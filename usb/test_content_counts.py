@@ -62,6 +62,18 @@ class PhotoSnapshotTests(unittest.TestCase):
                 with self.assertRaises(ValueError):aggregate_photos(database,bytes(broken))
             finally:connection.close()
 
+    def test_long_photo_schema_does_not_hide_counts(self):
+        connection = sqlite3.connect(':memory:')
+        try:
+            self.fixture(connection)
+            # SQLite parses all persistent definitions when loading the schema,
+            # including unrelated definitions longer than the old SQL limit.
+            definition = 'x' * 8192
+            connection.execute(f"CREATE TABLE ancillary (metadata TEXT DEFAULT '{definition}')")
+            self.assertEqual(aggregate_photos(connection.serialize()), {'PhotoCount': 2, 'VideoCount': 1})
+        finally:
+            connection.close()
+
     def test_limits_and_unknown_schema_do_not_produce_zero(self):
         with self.assertRaises(ValueError):committed_database(b'invalid')
         connection=sqlite3.connect(':memory:')

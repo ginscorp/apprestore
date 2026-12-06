@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.8.13'
+VERSION = '0.8.15'
 UPSTREAM_PROFILE_SIZE = 6708815
 UPSTREAM_PROFILE_SHA256 = '0a77c1b8c42f4157befac81779f2233d308b3d67d057d7785f8398021f38d9fc'
 
@@ -162,7 +162,7 @@ def main():
             'CFBundleDisplayName': 'AppRestore Preview' if args.mode != 'full' else 'AppRestore',
             'CFBundleIdentifier': 'org.example.apprestore.public' + ('.capture' if args.mode == 'capture' else ''),
             'CFBundleExecutable': 'AppRestore', 'CFBundlePackageType': 'APPL',
-            'CFBundleShortVersionString': VERSION, 'CFBundleVersion': '43',
+            'CFBundleShortVersionString': VERSION, 'CFBundleVersion': '45',
             'CFBundleIconFile': 'AppRestore.icns', 'LSMinimumSystemVersion': '14.0',
             'NSHighResolutionCapable': True, 'NSQuitAlwaysKeepsWindows': False,
             'CFBundleDevelopmentRegion': 'ru', 'CFBundleLocalizations': ['ru', 'en'],

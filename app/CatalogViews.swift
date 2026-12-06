@@ -91,7 +91,7 @@ struct MainContent: View {
                 }
                 ToolbarItem {
                     Button {Task{await model.refresh()}} label:{Label(L("Обновить каталоги"),systemImage:"arrow.clockwise")}
-                        .disabled(model.busy || !model.account.isEmpty || model.preview)
+                        .disabled(model.busy || model.catalogRefreshing || !model.account.isEmpty || model.preview)
                         .help(L("Обновить каталоги до входа в Apple ID"))
                 }
             }
@@ -100,7 +100,15 @@ struct MainContent: View {
         .background(Palette.canvas).foregroundStyle(Palette.ink).frame(minWidth:1000,minHeight:700)
         .environment(\.locale,interface.locale)
         .onAppear { interface.applyAppearance() }
-        .task { await model.startup(); await workspace.battery.start(); if model.preview && ProcessInfo.processInfo.environment["APPRESTORE_AUTH_PREVIEW"] == "1" {fields.email = "demo@example.test";fields.showSignIn = true} }
+        .task {
+            await model.loadStartupCatalog()
+            await model.startup()
+            if model.preview && ProcessInfo.processInfo.environment["APPRESTORE_AUTH_PREVIEW"] == "1" {
+                fields.email = "demo@example.test"
+                fields.showSignIn = true
+            }
+        }
+        .task { await workspace.battery.start() }
         .onChange(of:model.selected){_,_ in if model.licenseChecked != nil {model.licenseChecked = nil};if !model.preview {Task{if let app = model.selectedApp {await model.media.warm([app])}}}}
         .onChange(of:model.sort){_,value in UserDefaults.standard.set(value.rawValue,forKey:"catalogSort")}
         .onChange(of:model.account){_,value in if !value.isEmpty {fields.showSignIn = false}else{workspace.clearPrivate()}}

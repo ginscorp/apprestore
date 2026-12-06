@@ -98,7 +98,7 @@ async def inventory(ld):
  try:
   battery=await asyncio.wait_for(read_battery(ld),timeout=8)
   if battery.get('transient_battery_serial'):fields+=fields_from({'BatterySerialNumber':battery['transient_battery_serial']},{'BatterySerialNumber':'battery'},'apple_iopmpowersource')
-  statuses['battery']='available'
+  statuses['battery']='available' if battery else 'unavailable'
  except Exception:statuses['battery']='unavailable'
  try:
   major_minor=tuple(int(x) for x in str(ld.product_version).split('.')[:2]);modern=major_minor>=(17,4)

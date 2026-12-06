@@ -16,7 +16,7 @@ final class EngineBridge: @unchecked Sendable {
         if process?.isRunning == true { return }
         guard let resources = Bundle.main.resourceURL else { throw BridgeError(code: "engine_missing") }
         let p = Process(); p.executableURL = resources.appendingPathComponent("apprestore-engine")
-        let publicCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("AppRestorePublic/Catalog")
+        let publicCache = StartupCatalog.cacheDirectory
         p.environment = ["PATH":"/usr/bin:/bin", "APPRESTORE_RUNTIME":resources.appendingPathComponent("Runtime").path,
                          "APPRESTORE_CATALOG_SEED":resources.appendingPathComponent("Catalog").path,
                          "APPRESTORE_CATALOG_CACHE":publicCache.path, "APPRESTORE_LIBRARY":PublicEdition.dataRoot.appendingPathComponent("Library").path, "TMPDIR":NSTemporaryDirectory()]
@@ -124,6 +124,7 @@ final class USBBridge: @unchecked Sendable {
     @Published var search = "" { didSet { updateFiltered() } }
     @Published var selected: Int64?
     @Published var busy = false
+    @Published private(set) var catalogRefreshing = false
     var diagnosticCollectionPaused = false
     @Published var message: UIMessage = "Проверяем обновления каталогов…"
     @Published var account = ""
@@ -161,12 +162,23 @@ final class USBBridge: @unchecked Sendable {
     }
     func decode<T:Decodable>(_ type:T.Type,_ object:Any) throws -> T { try JSONDecoder().decode(type,from:JSONSerialization.data(withJSONObject:object)) }
     func refresh() async {
-        guard !busy && account.isEmpty else { return }; if preview { loadBundledPreview(); return }; busy = true; defer { busy = false }
+        guard !catalogRefreshing && account.isEmpty, !preview else { return }
+        catalogRefreshing = true
+        defer { catalogRefreshing = false }
         do { let data = try await engine.call(["action":"catalog"]); let result = try decode(CatalogPayload.self,data)
-            apps = result.apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }; statuses = result.status; media.setCatalog(apps)
+            guard !Task.isCancelled else { return }
+            let incoming = Set(result.apps.map(\.id))
+            let added = apps.filter { app in
+                !incoming.contains(app.id) && (app.sources.contains("Добавлен вручную") || app.sources.contains("Твой iPhone"))
+            }
+            apps = result.apps + added
+            statuses = result.status
+            media.setCatalog(apps)
             let fallback = statuses.contains { !["updated","unchanged"].contains($0.status) }
-            message = fallback ? "Каталог готов. Часть источников доступна из сохраненной копии." : .format("Каталоги обновлены: %@ приложений.",[String(apps.count)])
-        } catch { fail(error) }
+            if !busy && account.isEmpty && !diagnosticCollectionPaused {
+                message = fallback ? "Каталог готов. Часть источников доступна из сохраненной копии." : .format("Каталоги обновлены: %@ приложений.",[String(apps.count)])
+            }
+        } catch { if !Task.isCancelled && !busy && account.isEmpty && !diagnosticCollectionPaused { fail(error) } }
     }
     func login(email:String,password:String,code:String) async {
         guard !busy && !preview else {return}; lastOperation = "Вход в App Store"; busy = true; message = "Входим в App Store…"; defer { busy = false }
@@ -268,8 +280,10 @@ final class USBBridge: @unchecked Sendable {
     }
     func startup() async {
         await refresh()
-        if !preview { await scanDevices() }
-        if !preview { await media.backupNow(); Task { await media.warm(apps,all:true) } }
+        guard !preview, !Task.isCancelled else { return }
+        await media.backupNow()
+        guard !Task.isCancelled else { return }
+        await media.warm(apps,all:true)
     }
     func loadBundledPreview() {
         guard let url=Bundle.main.resourceURL?.appendingPathComponent("Demo/catalog.json"),
@@ -282,6 +296,20 @@ final class USBBridge: @unchecked Sendable {
         }
         media.setCatalog(apps)
         message="Демонстрация: вымышленные данные, операции отключены"
+    }
+
+    func loadStartupCatalog() async {
+        if preview { loadBundledPreview(); return }
+        guard apps.isEmpty, let seed = Bundle.main.resourceURL?.appendingPathComponent("Catalog") else { return }
+        let cache = preview ? nil : StartupCatalog.cacheDirectory
+        let local = await Task.detached(priority: .userInitiated) { StartupCatalog.load(seed: seed, cache: cache) }.value
+        guard !Task.isCancelled, apps.isEmpty, !local.apps.isEmpty else { return }
+        apps = local.apps
+        statuses = local.status
+        media.setCatalog(apps, seedIcons: false)
+        if preview {
+            message = "Предпросмотр интерфейса · данные каталога из сборки"
+        }
     }
 
 }

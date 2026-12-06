@@ -8,7 +8,7 @@ import plistlib
 import re
 import shutil
 from advanced import READ_ACTIONS as ADVANCED_READ, WRITE_ACTIONS as ADVANCED_WRITE, run_advanced
-from battery import read_battery, normalize as normalize_battery
+from battery import read_battery, read_power_source
 from device_inventory import inventory
 from device_storage import read_storage
 from content_counts import read_content_counts
@@ -38,7 +38,6 @@ def finite_number(value):
 
 
 async def overview(ld):
-    from pymobiledevice3.services.diagnostics import DiagnosticsService
     result = {"model": str(ld.all_values.get("ProductType", "")), "ios": str(ld.product_version),
               "build": str(ld.all_values.get("BuildVersion", "")),
               "name": str(ld.all_values.get("DeviceName", "iPhone"))[:120],
@@ -49,8 +48,7 @@ async def overview(ld):
     except Exception:
         pass
     try:
-        async with DiagnosticsService(ld) as service:
-            battery = await service.get_battery() or {}
+        battery, reading, _ = await read_power_source(ld)
         # Never return full IORegistry (serials, opaque blobs and unrelated private keys).
         for name in ("CurrentCapacity", "MaxCapacity", "DesignCapacity", "AppleRawCurrentCapacity",
                      "AppleRawMaxCapacity", "CycleCount", "Temperature", "Voltage", "Amperage",
@@ -58,8 +56,8 @@ async def overview(ld):
             value = battery.get(name)
             if isinstance(value, bool) or finite_number(value) is not None:
                 result["battery"][name] = value
-        result["battery_available"] = bool(result["battery"])
-        result["battery_reading"] = normalize_battery(battery)
+        result["battery_available"] = bool(reading)
+        result["battery_reading"] = reading or None
     except Exception:
         pass
     content=await read_content_counts(ld)

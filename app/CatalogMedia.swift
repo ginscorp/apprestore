@@ -198,8 +198,9 @@ final class PublicMediaClient: NSObject, URLSessionDataDelegate, @unchecked Send
            let map = try? JSONDecoder().decode([String:String].self,from:data) { bundled = map }
         try? FileManager.default.createDirectory(at:root.appendingPathComponent("icons"),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
     }
-    func setCatalog(_ apps: [CatalogApp]) {
+    func setCatalog(_ apps: [CatalogApp], seedIcons: Bool = true) {
         knownIDs = Set(apps.map(\.id))
+        guard seedIcons else { return }
         for app in apps {
             let dest = root.appendingPathComponent("icons/\(app.id).png")
             guard !FileManager.default.fileExists(atPath:dest.path),let name = bundled[String(app.id)],let source = Bundle.main.resourceURL?.appendingPathComponent("MediaSeed/icons/\(name)"),let data = try? Data(contentsOf:source),let png = PublicMediaPolicy.normalizedPNG(data) else {continue}

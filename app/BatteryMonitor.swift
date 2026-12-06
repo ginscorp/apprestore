@@ -24,7 +24,9 @@ import UniformTypeIdentifiers
     weak var workspace:DeviceWorkspace?
     private weak var app:AppModel?
     private let store=BatteryHistory(),reader=MacBatteryReader(),passportReader=MacPassportReader(),usb=USBBridge(),coconutReader=CoconutReader()
+    private let usbEvents = USBDeviceEvents()
     private var loop:Task<Void,Never>?
+    private var pendingDiscovery:Task<Void,Never>?
     private var started=false
     private var collection=BatteryCollectionPolicy()
     private var connectionSnapshots:[String:BatterySnapshot]=[:]
@@ -37,13 +39,53 @@ import UniformTypeIdentifiers
     var dailyPoints:[BatteryPoint]{guard let days=Int(period),let since=Calendar.current.date(byAdding:.day,value:-days,to:Date()) else{return cachedDaily};return cachedDaily.filter{$0.date>=since}}
     func start()async {
         guard !started,app?.preview==false else{return};started=true
-        do{devices=try await store.devices()}catch{status = .key(Self.message(error));return}
-        await refresh(onlyTracked:true)
-        loop=Task{@MainActor [weak self] in while !Task.isCancelled{do{try await Task.sleep(nanoseconds:15_000_000_000)}catch{return};guard let self else{return};await self.refresh(onlyTracked:true)}}
+        do{devices=try await store.devices()}catch{status = .key(Self.message(error))}
+        guard !Task.isCancelled else{started=false;return}
+        let observing = usbEvents.start { [weak self] in self?.requestDiscovery() }
+        requestDiscovery()
+        loop = Task { [weak self] in
+            // Recheck trust changes and missed events. Without notifications,
+            // retain the previous polling interval.
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(observing ? 60 : 15)) }
+                catch { return }
+                guard let self else { return }
+                self.requestDiscovery()
+            }
+        }
     }
-    func stop(){loop?.cancel();loop=nil;usb.cancel()}
+    func stop() {
+        loop?.cancel()
+        loop = nil
+        pendingDiscovery?.cancel()
+        pendingDiscovery = nil
+        usbEvents.stop()
+        usb.cancel()
+        started = false
+    }
+    private var canRefresh: Bool {
+        guard let app else { return false }
+        return !app.preview && !app.diagnosticCollectionPaused && !app.busy && !busy
+            && workspace?.busy != true && workspace?.photos.busy != true && workspace?.albumSync.busy != true
+    }
+    private func requestDiscovery() {
+        pendingDiscovery?.cancel()
+        pendingDiscovery = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+                while let self, !Task.isCancelled {
+                    if self.canRefresh {
+                        self.pendingDiscovery = nil
+                        await self.refresh(onlyTracked: true)
+                        return
+                    }
+                    try await Task.sleep(for: .seconds(1))
+                }
+            } catch {}
+        }
+    }
     func refresh(onlyTracked:Bool=false,target requestedTarget:String?=nil)async {
-        guard let app,!app.preview,!app.diagnosticCollectionPaused,!app.busy,!busy,workspace?.busy != true,workspace?.photos.busy != true,workspace?.albumSync.busy != true else{return}
+        guard let app,canRefresh else{return}
         busy=true;var ownsAppBusy=false;defer{busy=false;if ownsAppBusy{app.busy=false}}
         do{
             let discovery=try await usb.call(["action":"devices"]),connected=try app.decode([Device].self,discovery["devices"] ?? [])
@@ -52,7 +94,7 @@ import UniformTypeIdentifiers
             collection.observeConnectedDevices(present)
             connectionSnapshots=connectionSnapshots.filter{present.contains($0.key)}
             connectionOverviews=connectionOverviews.filter{present.contains($0.key)}
-            app.devices=connected
+            if app.devices != connected { app.devices=connected }
             if !connected.contains(where:{$0.udid==app.target}){app.target=connected.count==1 ? connected[0].udid:""}
             let previousPhone=phone?.device.id
             phone=trusted.contains(app.target) ? connectionSnapshots[app.target]:nil

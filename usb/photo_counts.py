@@ -8,7 +8,7 @@ import asyncio
 import sqlite3
 import struct
 
-MAX_DATABASE = 32 * 1024 * 1024
+MAX_DATABASE = 64 * 1024 * 1024
 MAX_WAL = 16 * 1024 * 1024
 DATABASE = '/PhotoData/Photos.sqlite'
 
@@ -82,7 +82,9 @@ def aggregate_photos(database, wal=b''):
         connection.execute('PRAGMA query_only=ON')
         connection.execute('PRAGMA temp_store=MEMORY')
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
-        connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 4096)
+        # SQLite also applies this limit while parsing stored table and trigger
+        # definitions. Photos can have schema statements longer than 4 KiB.
+        connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 1024 * 1024)
         budget = 4000
         def progress():
             nonlocal budget
