@@ -6,7 +6,7 @@
 
 [Start locally](#start-locally) · [Screenshots](#screenshots) · [Build the full application](#build-the-full-application) · [Data and permissions](#data-and-permissions)
 
-A native macOS workspace for Apple app recovery, trusted iPhone tools, and local battery history. This public adaptation is based on **AppRestore 0.8.15 build 45**, with the **0.8.2 Apple engine protocol**. Its public edition is **0.8.15**.
+A native macOS workspace for Apple app recovery, trusted iPhone tools, and local battery history. This public adaptation is based on **AppRestore 0.8.17 build 47**, with the **0.8.2 Apple engine protocol**. Its public edition is **0.8.17**.
 
 The interface and documentation support **English and Russian**. The screenshots use invented data in the actual native SwiftUI views. They do not show a real connected device or an authenticated Apple account.
 
@@ -14,7 +14,7 @@ The interface and documentation support **English and Russian**. The screenshots
 
 ## Features
 
-This source update adds quicker initial catalog loading, improved USB device discovery, and current iOS battery temperature and photo/video count handling.
+The catalog shows source status and newly seen IDs. Refreshes keep the last usable lists during outages. Artwork is fetched separately. Apple verifies download access.
 
 - A native SwiftUI/AppKit device workspace, app catalog, restore queue and local cache.
 - Apple login/2FA, app availability checks and download/package verification through a modified ipatool engine. Apple decides whether the current account may obtain an app.
@@ -38,7 +38,7 @@ Expected result: **AppRestore Preview.app** opens a native workspace. Choose **A
 
 ## Screenshots
 
-These macOS screenshots illustrate the earlier public edition and use synthetic fixtures. The preview labels identify demo data and disabled device connections. The Russian README uses the Russian overview; the other shared screens use English. Click for full resolution.
+The gallery shows build 47 with synthetic data. The simulated connection and names come from the preview. Apple and USB calls are blocked. The cover at the top shows the previous design.
 
 <table>
 <tr>

@@ -44,8 +44,8 @@ enum PrivatePanels {
     @Published var fraction:Double=0
     @Published var status:UIMessage="Выбери действие. Личные данные автоматически не читаются."
     @Published var overview:DeviceOverview?
-    @Published var installed:[DeviceApp]=[]
-    @Published var installedSearch=""
+    @Published var installed:[DeviceApp]=[]{didSet{updateInstalled()}}
+    @Published var installedSearch=""{didSet{updateInstalled()}}
     @Published var deviceImages:[String:NSImage]=[:]
     @Published var reports:[CrashItem]=[]
     @Published var crashSummary:[String:String]=[:]
@@ -94,7 +94,13 @@ enum PrivatePanels {
     private var pending:[String:Any]?
     private var pendingBackupSource=""
     var device:Device?{app.devices.first{$0.udid==app.target}}
-    var filteredInstalled:[DeviceApp]{installed.filter{installedSearch.isEmpty || ($0.name+" "+$0.bundle).localizedCaseInsensitiveContains(installedSearch)}}
+    private(set) var filteredInstalled: [DeviceApp] = []
+    private func updateInstalled() {
+        let query = installedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        filteredInstalled = query.isEmpty ? installed : installed.filter {
+            ($0.name + " " + $0.bundle).localizedCaseInsensitiveContains(query)
+        }
+    }
     init(app:AppModel){self.app=app;self.battery=BatteryMonitor(app:app);self.battery.workspace=self}
     func decode<T:Decodable>(_ type:T.Type,_ data:Any)throws->T{try app.decode(type,data)}
     func request(_ action:String,_ values:[String:Any]=[:])throws->[String:Any] {
@@ -192,7 +198,11 @@ enum PrivatePanels {
     func uploadDocuments(_ paths:[URL])async {guard !paths.isEmpty,paths.count<=100 else{return};await stage("file_upload_plan",values:["bundle":sharingBundle,"path":documentPath,"local_files":paths.map(\.path),"upload_nonce":UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()],title:"Передать документы в приложение?")}
     func createBackup()async {guard !backupPassword.isEmpty,let folder=PrivatePanels.folder() else{return};await stage("backup_plan",values:["destination":folder.path,"max_bytes":Int64(backupLimitGiB)*1024*1024*1024,"backup_password":backupPassword,"enable_encryption_confirmed":enableEncryption],title:"Создать зашифрованную копию iPhone?")}
     func commitPlan()async {
-        guard let payload=pending else{return};pending=nil;showConfirmation=false
+        guard let payload=pending else{return}
+        let source=pendingBackupSource
+        discardPlan()
+        if let target=payload["udid"] as? String, target != app.target || device?.paired != true {status="Выбери iPhone для работы.";return}
+        if payload["backup_directory"] != nil && source != backupDirectory {status="Выбранная копия изменилась. Повтори проверку.";return}
         await perform{
             var result=try await self.call(payload)
             if result["launch_requested"] as? Bool == true {self.status="Запрос запуска принят. Проверь на iPhone, открылось ли приложение без сбоя.";return}
@@ -205,8 +215,8 @@ enum PrivatePanels {
             self.status = .format("Готово: %@ файлов, %@. Результат проверен.",[String(result["count"] as? Int ?? 0),humanSize(result["bytes"] as? Int64 ?? 0)])
         }
     }
-    func discardPlan(){pending=nil;showConfirmation=false}
-    func chooseBackup()async {guard let folder=PrivatePanels.folder() else{return};backupDirectory=folder.path;backupPassword="";backupFiles=[];chats=[];messages=[];contacts=[];await inspectBackup()}
+    func discardPlan(){pending=nil;pendingBackupSource="";confirmationTitle="";confirmationDetail="";showConfirmation=false}
+    func chooseBackup()async {guard !busy,!app.busy,!app.preview,let folder=PrivatePanels.folder() else{return};clearArchive();discardPlan();backupDirectory=folder.path;await inspectBackup()}
     func inspectBackup()async {await perform{
         let result=try await self.call(self.request("backup_inspect",["backup_directory":self.backupDirectory]));self.backupSummary=try self.decode(BackupSummary.self,result);self.status="Прочитаны служебные сведения выбранной копии. Для личных данных выбери раздел."
     }}
@@ -234,36 +244,96 @@ enum PrivatePanels {
         data["include_attachments"]=includeAttachments
         await stage("archive_export_plan",values:data,title:"Экспортировать выбранные личные данные?")
     }
-    func clearPrivate(){guard !busy,!photos.busy,!albumSync.busy else{return};albumSync.clear();overview=nil;installed=[];deviceImages=[:];reports=[];crashSummary=[:];selectedReport=nil;homeItems=[];homeUnsupported=0;developer=[:];screenData=nil;launchBundle="";indicatorFile="";indicatorResult=nil;indicatorSMS=false;indicatorSafari=false;indicatorFiles=false;profiles=[];sharingApps=[];sharingBundle="";files=[];selectedFiles=[];backupPassword="";backupDirectory="";backupSummary=nil;backupFiles=[];chats=[];messages=[];contacts=[];selectedChats=[];selectedContacts=[];selectedBackupFiles=[];pending=nil;queue=[];lastDirectory="";photos.disconnect();status="Личные сведения закрыты. Общий каталог сохранен."}
-    func addToQueue(_ application:CatalogApp){guard queue.count<25,!queue.contains(where:{$0.id==application.id}) else{return};queue.append(RestoreQueueItem(id:application.id,name:application.name))}
+    private func clearArchive() {
+        backupPassword="";backupDirectory="";backupSummary=nil;backupFiles=[]
+        backupSearch="";backupHasMore=false;chats=[];messages=[];contacts=[]
+        selectedChats=[];selectedContacts=[];selectedBackupFiles=[]
+        includeAttachments=false;enableEncryption=false;pendingBackupSource=""
+    }
+    func clearPrivate() {
+        guard !busy,!photos.busy,!albumSync.busy else{return}
+        app.invalidateConfirmations()
+        albumSync.clear();overview=nil;installed=[];installedSearch="";deviceImages=[:]
+        reports=[];crashSummary=[:];selectedReport=nil;homeItems=[];homeUnsupported=0
+        developer=[:];screenData=nil;launchBundle="";indicatorFile="";indicatorResult=nil
+        indicatorSMS=false;indicatorSafari=false;indicatorFiles=false;profiles=[]
+        sharingApps=[];sharingBundle="";documentPath="/";files=[];selectedFiles=[]
+        clearArchive();discardPlan();confirmationTitle="";confirmationDetail=""
+        queue=[];queueReplaceExisting=false;queueStop=false;showQueueConfirmation=false;queuePlan=nil
+        lastDirectory="";fraction=0;photos.disconnect()
+        app.sourceApps=[];app.showTransfer=false
+        status="Личные сведения закрыты. Общий каталог сохранен."
+    }
+    func addToQueue(_ application:CatalogApp){
+        guard !busy,queue.count<25,!queue.contains(where:{$0.id==application.id}) else{return}
+        queue.append(RestoreQueueItem(id:application.id,name:application.name))
+    }
+    private var queuePlan:(device:String,account:String,ids:[Int64],replace:Bool)?
+    func requestQueue() {
+        guard let device,device.paired,!app.preview,!busy,!app.busy,!app.account.isEmpty,!queue.isEmpty else{return}
+        queuePlan=(device.udid,app.account,queue.map(\.id),queueReplaceExisting)
+        showQueueConfirmation=true
+    }
     func restoreQueue()async {
-        guard !app.account.isEmpty,let device,!busy,!app.busy,!queue.isEmpty,!app.preview else{return}
-        let target=device.udid,account=app.account;busy=true;app.busy=true;canCancel=false;queueStop=false
-        defer{busy=false;app.busy=false}
+        guard !busy,!app.busy,!app.preview,let plan=queuePlan else{return}
+        queuePlan=nil
+        guard let device,device.paired,device.udid==plan.device,!app.account.isEmpty,app.account==plan.account,
+              !queue.isEmpty,queue.map(\.id)==plan.ids,queueReplaceExisting==plan.replace else {
+            status="Очередь изменилась. Подтверди ее еще раз.";return
+        }
+        busy=true;app.busy=true;canCancel=false;queueStop=false;fraction=0
+        defer{busy=false;app.busy=false;queueStop=false}
+        queue=queue.map {RestoreQueueItem(id:$0.id,name:$0.name)}
+        var completed=0,installedCount=0,skipped=0,failed=0
         do {
-            
             for index in queue.indices {
                 if queueStop {break}
-                guard app.target==target,app.account==account else{throw BridgeError(code:"installation_plan_changed")}
-                let id=queue[index].id;queue[index].launchConfirmed=false
+                guard app.target==plan.device,app.account==plan.account else{throw BridgeError(code:"installation_plan_changed")}
+                let id=queue[index].id
+                status = .format("Восстановление %@ из %@ · %@",[String(index+1),String(queue.count),queue[index].name])
                 do {
-                    queue[index].state="Проверка";_=try await app.engine.call(["action":"check","app_id":id])
-                    if queueStop {break}
+                    queue[index].state="Проверка"
+                    _=try await app.engine.call(["action":"check","app_id":id])
+                    if queueStop {queue[index].state="Остановлено";break}
                     queue[index].state="Загрузка"
                     let package=try await app.engine.call(["action":"download","app_id":id,"confirmed":true])
-                    guard let path=package["path"] as? String,package["license_ready"] as? Bool == true else{throw BridgeError(code:"license_data_missing")}
+                    guard let path=package["path"] as? String,!path.isEmpty,package["license_ready"] as? Bool == true else{throw BridgeError(code:"license_data_missing")}
                     app.packagePath=path;app.packageApp=id
+                    app.cacheUsed=package["cache_used"] as? Bool ?? false
+                    app.cacheStored=package["cache_stored"] as? Bool ?? false
+                    if queueStop {queue[index].state="Остановлено";break}
                     let compatibility=try await call(request("package_check",["path":path]))
-                    queue[index].version=compatibility["version"] as? String ?? "";queue[index].minimumIOS=compatibility["minimum_ios"] as? String ?? "";queue[index].checkedIOS=compatibility["ios"] as? String ?? "";queue[index].bundle=compatibility["bundle"] as? String ?? ""
-                    let listing=try await call(request("apps"));let existing=try decode([DeviceApp].self,listing["apps"] ?? [])
-                    if let bundle=compatibility["bundle"] as? String,existing.contains(where:{$0.bundle==bundle}),!queueReplaceExisting {queue[index].state="Пропущено: уже установлено";continue}
-                    if queueStop {break}
-                    queue[index].state="Установка"
-                    _=try await call(["action":"install","udid":target,"path":path,"confirmed":true,"compatibility":compatibility])
-                    queue[index].state="Установлено";fraction=Double(index+1)/Double(queue.count)
-                }catch {queue[index].state="Ошибка";queue[index].error=(error as? BridgeError)?.code ?? "operation_failed";if ["session_expired","device_not_found","installation_plan_changed"].contains(queue[index].error){throw error}}
+                    guard compatibility["compatible"] as? Bool == true,let bundle=compatibility["bundle"] as? String,!bundle.isEmpty else{throw BridgeError(code:"invalid_response")}
+                    queue[index].version=compatibility["version"] as? String ?? ""
+                    queue[index].minimumIOS=compatibility["minimum_ios"] as? String ?? ""
+                    queue[index].checkedIOS=compatibility["ios"] as? String ?? ""
+                    queue[index].bundle=bundle
+                    let listing=try await call(request("apps"))
+                    guard let raw=listing["apps"] else{throw BridgeError(code:"invalid_response")}
+                    let existing=try decode([DeviceApp].self,raw)
+                    if queueStop {queue[index].state="Остановлено";break}
+                    guard app.target==plan.device,app.account==plan.account,self.device?.paired==true else{throw BridgeError(code:"installation_plan_changed")}
+                    if !plan.replace && existing.contains(where:{$0.bundle==bundle}) {
+                        queue[index].state="Пропущено: уже установлено";skipped+=1
+                    } else {
+                        queue[index].state="Установка"
+                        let result=try await call(["action":"install","udid":plan.device,"path":path,"confirmed":true,"compatibility":compatibility])
+                        guard result["installed"] as? Bool == true,result["bundle"] as? String == bundle else{throw BridgeError(code:"invalid_response")}
+                        queue[index].state="Установлено";installedCount+=1
+                    }
+                }catch {
+                    queue[index].state="Ошибка"
+                    queue[index].error=(error as? BridgeError)?.code ?? "operation_failed"
+                    failed+=1
+                    if ["session_expired","device_not_found","installation_plan_changed","not_paired"].contains(queue[index].error){throw error}
+                }
+                completed+=1
+                fraction=Double(completed)/Double(queue.count)
             }
-            status="Очередь остановлена или завершена. Проверь запуск установленных приложений на iPhone."
+            status = .format(queueStop && completed<queue.count ?
+                "Очередь остановлена. Установлено %@ · пропущено %@ · ошибок %@." :
+                "Очередь завершена. Установлено %@ · пропущено %@ · ошибок %@.",
+                [String(installedCount),String(skipped),String(failed)])
         }catch{status = .key(Self.errorText((error as? BridgeError)?.code ?? "workspace_failed"))}
     }
     static func errorText(_ code:String)->String {

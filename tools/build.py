@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.8.15'
+VERSION = '0.8.17'
 UPSTREAM_PROFILE_SIZE = 6708815
 UPSTREAM_PROFILE_SHA256 = '0a77c1b8c42f4157befac81779f2233d308b3d67d057d7785f8398021f38d9fc'
 
@@ -121,7 +121,7 @@ def main():
         copied_file(ROOT / 'LICENSE', resources / 'Licenses/AppRestore-LICENSE.txt')
     sources = sorted((ROOT / 'app').glob('*.swift'))
     command = ['/usr/bin/swiftc', '-swift-version', '5', '-target', 'arm64-apple-macos14.0',
-               '-module-cache-path', args.swift_cache.resolve() if args.swift_cache else cache / 'swift-modules', '-parse-as-library', '-O',
+               '-module-cache-path', args.swift_cache.resolve() if args.swift_cache else cache / 'swift-modules', '-parse-as-library', '-O', '-whole-module-optimization', '-j2',
                '-import-objc-header', ROOT / 'app/NativeSMART.h']
     if args.mode == 'capture':
         command += ['-D', 'APPRESTORE_LAYOUT_TEST']
@@ -162,7 +162,7 @@ def main():
             'CFBundleDisplayName': 'AppRestore Preview' if args.mode != 'full' else 'AppRestore',
             'CFBundleIdentifier': 'org.example.apprestore.public' + ('.capture' if args.mode == 'capture' else ''),
             'CFBundleExecutable': 'AppRestore', 'CFBundlePackageType': 'APPL',
-            'CFBundleShortVersionString': VERSION, 'CFBundleVersion': '45',
+            'CFBundleShortVersionString': VERSION, 'CFBundleVersion': '47',
             'CFBundleIconFile': 'AppRestore.icns', 'LSMinimumSystemVersion': '14.0',
             'NSHighResolutionCapable': True, 'NSQuitAlwaysKeepsWindows': False,
             'CFBundleDevelopmentRegion': 'ru', 'CFBundleLocalizations': ['ru', 'en'],

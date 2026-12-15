@@ -8,10 +8,29 @@ import UniformTypeIdentifiers
     @Published var mac:BatterySnapshot?
     @Published var observations:[String:TechnicalObservation]=[:]
     @Published var phone:BatterySnapshot?
-    @Published var points:[BatteryPoint]=[]{didSet{
-        let packs=Array(Set(points.map{$0.reading.pack_hash ?? "unknown"})).sorted();packIndexes=Dictionary(uniqueKeysWithValues:packs.enumerated().map{($0.element,$0.offset+1)})
-        var daily:[String:BatteryPoint]=[:];let cal=Calendar.current;for point in points{let key=String(cal.startOfDay(for:point.date).timeIntervalSince1970)+":"+(point.reading.pack_hash ?? "unknown");daily[key]=point};cachedDaily=daily.values.sorted{$0.date<$1.date}
-    }}
+    @Published private(set) var points:[BatteryPoint]=[]
+    #if APPRESTORE_LAYOUT_TEST
+    func setDemoHistory(_ rows:[BatteryPoint]) {
+        let summary=Self.summarize(rows,calendar:.current)
+        packIndexes=summary.0
+        cachedDaily=summary.1
+        points=rows
+    }
+    #endif
+    private var historyGeneration:UInt64=0
+    // Database rows are chronological. Keep only the latest reading of each
+    // pack on a given day. Hovering over a chart never rebuilds this index.
+    nonisolated static func summarize(_ points:[BatteryPoint],calendar:Calendar) -> ([String:Int],[BatteryPoint]) {
+        var packs=Set<String>()
+        var days=[Date:[String:BatteryPoint]]()
+        for point in points {
+            let pack=point.reading.pack_hash ?? "unknown"
+            packs.insert(pack)
+            days[calendar.startOfDay(for:point.date),default:[:]][pack]=point
+        }
+        let indices=Dictionary(uniqueKeysWithValues:packs.sorted().enumerated().map{($0.element,$0.offset+1)})
+        return (indices,days.values.flatMap{$0.values}.sorted{$0.date<$1.date})
+    }
     private(set) var packIndexes:[String:Int]=[:]
     private var cachedDaily:[BatteryPoint]=[]
     @Published var historyID=""
@@ -35,8 +54,20 @@ import UniformTypeIdentifiers
     var current:BatterySnapshot?{scope=="mac" ? mac:phone}
     var savedDevice:BatteryDevice?{devices.first{$0.id==(scope=="history" ? historyID:current?.device.id ?? "")}}
     var tracking:Bool{savedDevice?.tracking ?? (current != nil)}
-    var visiblePoints:[BatteryPoint]{guard let days=Int(period),let since=Calendar.current.date(byAdding:.day,value:-days,to:Date()) else{return points};return points.filter{$0.date>=since}}
-    var dailyPoints:[BatteryPoint]{guard let days=Int(period),let since=Calendar.current.date(byAdding:.day,value:-days,to:Date()) else{return cachedDaily};return cachedDaily.filter{$0.date>=since}}
+    nonisolated static func lowerBound(_ series:[BatteryPoint],date:Date)->Int {
+        var lo=0,hi=series.count
+        while lo<hi {
+            let mid=lo+(hi-lo)/2
+            if series[mid].date<date {lo=mid+1}else{hi=mid}
+        }
+        return lo
+    }
+    private func recent(_ series:[BatteryPoint])->ArraySlice<BatteryPoint> {
+        guard let days=Int(period),let since=Calendar.current.date(byAdding:.day,value:-days,to:Date()) else{return series[...]}
+        return series[Self.lowerBound(series,date:since)...]
+    }
+    var visiblePoints:ArraySlice<BatteryPoint>{recent(points)}
+    var dailyPoints:ArraySlice<BatteryPoint>{recent(cachedDaily)}
     func start()async {
         guard !started,app?.preview==false else{return};started=true
         do{devices=try await store.devices()}catch{status = .key(Self.message(error))}
@@ -89,6 +120,13 @@ import UniformTypeIdentifiers
         busy=true;var ownsAppBusy=false;defer{busy=false;if ownsAppBusy{app.busy=false}}
         do{
             let discovery=try await usb.call(["action":"devices"]),connected=try app.decode([Device].self,discovery["devices"] ?? [])
+            // The asynchronous probe can finish after an export has begun.
+            // Postpone all changes, including target selection, until idle.
+            guard !app.busy,!app.diagnosticCollectionPaused,workspace?.busy != true,
+                  workspace?.photos.busy != true,workspace?.albumSync.busy != true,!Task.isCancelled else{
+                if started && !Task.isCancelled {requestDiscovery()}
+                return
+            }
             let trusted=Set(connected.filter{$0.paired}.map(\.udid))
             let present=Set(connected.map(\.udid))
             collection.observeConnectedDevices(present)
@@ -154,7 +192,13 @@ import UniformTypeIdentifiers
         try await store.recordPassport(passport,device:snapshot.device)
         await reloadHistory()
     }
-    func targetChanged(){let id=app?.target ?? "";phone=connectionSnapshots[id];workspace?.overview=connectionOverviews[id];if scope=="iphone"{points=[];Task{await reloadHistory()}}}
+    func targetChanged(){
+        let id=app?.target ?? ""
+        let trusted=app?.devices.contains{$0.udid==id && $0.paired} == true
+        phone=trusted ? connectionSnapshots[id]:nil
+        workspace?.overview=trusted ? connectionOverviews[id]:nil
+        if scope=="iphone"{points=[];cachedDaily=[];packIndexes=[:];Task{await reloadHistory()}}
+    }
     func setTracking(_ value:Bool)async {
         guard !busy else{return}
         do{
@@ -164,8 +208,25 @@ import UniformTypeIdentifiers
         }catch{status = .key(Self.message(error))}
     }
     func reloadHistory()async {
+        guard app?.preview == false else{return}
+        historyGeneration &+= 1
+        let generation=historyGeneration
         let id=scope=="history" ? historyID:(current?.device.id ?? "")
-        do{let loaded=id.isEmpty ? []:try await store.points(id);guard id==(scope=="history" ? historyID:(current?.device.id ?? "")) else{return};points=loaded;if !id.isEmpty{observations[id]=try await store.passport(id)};if let mac{observations[mac.device.id]=try await store.passport(mac.device.id)};if let phone{observations[phone.device.id]=try await store.passport(phone.device.id)}}catch{status = .key(Self.message(error))}
+        do {
+            let loaded=id.isEmpty ? []:try await store.points(id)
+            guard generation==historyGeneration else{return}
+            let calendar=Calendar.current
+            let summary=await Task.detached(priority:.utility){Self.summarize(loaded,calendar:calendar)}.value
+            guard generation==historyGeneration,id==(scope=="history" ? historyID:(current?.device.id ?? "")) else{return}
+            packIndexes=summary.0;cachedDaily=summary.1;points=loaded
+            let relevant=Set([id,mac?.device.id,phone?.device.id].compactMap{$0}).filter{!$0.isEmpty}
+            var fresh=[String:TechnicalObservation]()
+            for key in relevant {
+                fresh[key]=try await store.passport(key)
+                guard generation==historyGeneration else{return}
+            }
+            observations=fresh
+        }catch{if generation==historyGeneration {status = .key(Self.message(error))}}
     }
     func selectScope()async {
         if scope=="history",historyID.isEmpty{historyID=devices.first?.id ?? ""}

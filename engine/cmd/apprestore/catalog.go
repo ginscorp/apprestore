@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 type catalogApp struct {
@@ -25,6 +26,7 @@ type catalogApp struct {
 	Aliases  []string `json:"aliases"`
 	Sources  []string `json:"sources"`
 	Category string   `json:"category"`
+	Icon     string   `json:"icon,omitempty"`
 }
 type catalogSource struct{ ID, Path, Format string }
 
@@ -35,9 +37,11 @@ var catalogSources = []catalogSource{
 }
 
 type sourceCache struct {
-	ETag    string       `json:"etag"`
-	Checked string       `json:"checked"`
-	Apps    []catalogApp `json:"apps"`
+	Revision    int          `json:"revision"`
+	SnapshotUTC string       `json:"snapshotUTC,omitempty"`
+	ETag        string       `json:"etag"`
+	Checked     string       `json:"checked"`
+	Apps        []catalogApp `json:"apps"`
 }
 type sourceStatus struct {
 	Source string `json:"source"`
@@ -63,8 +67,19 @@ func nameClean(s string) string {
 	}
 	return s
 }
+
+// Only retain relative artwork references. Never follow a source-supplied URL.
+func localCatalogIcon(value string) string {
+	raw := strings.TrimSuffix(strings.TrimPrefix(value, "icons/"), ".png")
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id < 1 || id > 99999999999 || value != "icons/"+strconv.FormatInt(id, 10)+".png" {
+		return ""
+	}
+	return value
+}
+
 func parseCatalog(data []byte, kind, source string) ([]catalogApp, error) {
-	if len(data) == 0 || len(data) > 2*1024*1024 {
+	if len(data) == 0 || len(data) > 2*1024*1024 || !utf8.Valid(data) {
 		return nil, errors.New("invalid_size")
 	}
 	var rows []catalogApp
@@ -83,6 +98,7 @@ func parseCatalog(data []byte, kind, source string) ([]catalogApp, error) {
 				ID       int64  `json:"id"`
 				Name     string `json:"name"`
 				Category string `json:"category"`
+				Icon     string `json:"icon"`
 			} `json:"apps"`
 		}
 		if json.Unmarshal(data, &payload) != nil {
@@ -91,6 +107,9 @@ func parseCatalog(data []byte, kind, source string) ([]catalogApp, error) {
 		for _, x := range payload.Apps {
 			if err := add(x.ID, x.Name, x.Category); err != nil {
 				return nil, err
+			}
+			if source == "back-to-iphone" {
+				rows[len(rows)-1].Icon = localCatalogIcon(x.Icon)
 			}
 		}
 	case "lines":
@@ -202,11 +221,133 @@ func (p publicTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	clean := r.Clone(r.Context())
 	clean.Header = make(http.Header)
 	clean.Header.Set("User-Agent", "AppRestore/0.1 catalog")
-	if tag := r.Header.Get("If-None-Match"); len(tag) < 256 {
+	if tag := r.Header.Get("If-None-Match"); tag != "" && len(tag) < 256 {
 		clean.Header.Set("If-None-Match", tag)
 	}
 	return p.base.RoundTrip(clean)
 }
+
+// Reject an entire malformed cache instead of accepting a partially decoded
+// Go structure, particularly when an ETag would stop a fresh download.
+func readSourceFile(root string, s catalogSource, bundled bool) sourceCache {
+	if root == "" {
+		return sourceCache{}
+	}
+	path := filepath.Join(root, s.ID+".json")
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() < 1 || fi.Size() > 4*1024*1024 {
+		return sourceCache{}
+	}
+	data, err := os.ReadFile(path)
+	var prev sourceCache
+	if err != nil || len(data) > 4*1024*1024 || !utf8.Valid(data) || json.Unmarshal(data, &prev) != nil || len(prev.Apps) < 1 || len(prev.Apps) > 10000 {
+		return sourceCache{}
+	}
+	for i := range prev.Apps {
+		a := &prev.Apps[i]
+		a.Name = nameClean(a.Name)
+		if a.ID < 1 || a.ID > 99999999999 || a.Name == "" {
+			return sourceCache{}
+		}
+		a.Aliases = []string{a.Name}
+		a.Sources = []string{s.ID}
+		a.Category = nameClean(a.Category)
+		if s.ID == "back-to-iphone" {
+			a.Icon = localCatalogIcon(a.Icon)
+		} else {
+			a.Icon = ""
+		}
+	}
+	if bundled || (s.ID == "back-to-iphone" && prev.Revision < 2) || len(prev.ETag) >= 256 || strings.IndexFunc(prev.ETag, unicode.IsControl) != -1 {
+		prev.ETag = ""
+	}
+	return prev
+}
+
+func uniqueAppIDs(apps []catalogApp) int {
+	ids := make(map[int64]struct{}, len(apps))
+	for _, a := range apps {
+		ids[a.ID] = struct{}{}
+	}
+	return len(ids)
+}
+
+func bestSnapshot(root, seed string, s catalogSource) sourceCache {
+	cached := readSourceFile(root, s, false)
+	fallback := readSourceFile(seed, s, true)
+	if len(cached.Apps) == 0 {
+		return fallback
+	}
+	baseline, err := time.Parse(time.RFC3339, fallback.SnapshotUTC)
+	checked, _ := time.Parse(time.RFC3339, cached.Checked)
+	if err == nil && checked.Before(baseline) {
+		return fallback
+	}
+	return cached
+}
+
+func storeCatalogFile(path string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil || len(data) > 4*1024*1024 {
+		return errors.New("invalid_cache")
+	}
+	dir := filepath.Dir(path)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".catalog-")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err == nil {
+		err = os.Rename(name, path)
+	}
+	if err != nil {
+		_ = os.Remove(name)
+	}
+	return err
+}
+
+func deferSource(root string, s catalogSource, res *http.Response, now time.Time) {
+	if root == "" {
+		return
+	}
+	later := now.Add(15 * time.Minute)
+	header := res.Header.Get("Retry-After")
+	if until, err := http.ParseTime(header); err == nil {
+		later = until
+	} else if seconds, err := strconv.ParseUint(header, 10, 32); err == nil {
+		later = now.Add(time.Duration(seconds) * time.Second)
+	}
+	if later.After(now.Add(24 * time.Hour)) {
+		later = now.Add(24 * time.Hour)
+	}
+	if later.After(now) {
+		_ = storeCatalogFile(filepath.Join(root, s.ID+".retry"), later.Unix())
+	}
+}
+
+func coolingDown(root string, s catalogSource, now time.Time) bool {
+	if root == "" {
+		return false
+	}
+	p := filepath.Join(root, s.ID+".retry")
+	f, e := os.Lstat(p)
+	if e != nil || !f.Mode().IsRegular() || f.Size() > 32 {
+		return false
+	}
+	b, e := os.ReadFile(p)
+	var until int64
+	return e == nil && json.Unmarshal(b, &until) == nil && now.Unix() < until && until <= now.Add(24*time.Hour).Unix()
+}
+
 func loadCatalog(parent context.Context) (catalogResult, error) {
 	root := os.Getenv("APPRESTORE_CATALOG_CACHE")
 	seedRoot := os.Getenv("APPRESTORE_CATALOG_SEED")
@@ -214,9 +355,12 @@ func loadCatalog(parent context.Context) (catalogResult, error) {
 	defer cancel()
 	base := netguard.Base()
 	base.Proxy = nil
-	base.TLSHandshakeTimeout = 3 * time.Second
+	base.TLSHandshakeTimeout = 6 * time.Second
 	defer base.CloseIdleConnections()
-	client := &http.Client{Timeout: 3 * time.Second, Transport: publicTransport{base}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect_blocked") }}
+	client := &http.Client{Timeout: 6 * time.Second, Transport: publicTransport{base}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect_blocked") }}
+	return fetchCatalog(ctx, client, root, seedRoot)
+}
+func fetchCatalog(ctx context.Context, client *http.Client, root, seedRoot string) (catalogResult, error) {
 	groups := make([][]catalogApp, len(catalogSources))
 	statuses := make([]sourceStatus, len(catalogSources))
 	var wg sync.WaitGroup
@@ -224,20 +368,14 @@ func loadCatalog(parent context.Context) (catalogResult, error) {
 		wg.Add(1)
 		go func(i int, s catalogSource) {
 			defer wg.Done()
-			var previous sourceCache
+			previous := bestSnapshot(root, seedRoot, s)
 			path := filepath.Join(root, s.ID+".json")
-			if root != "" {
-				if b, e := os.ReadFile(path); e == nil && len(b) <= 4*1024*1024 {
-					_ = json.Unmarshal(b, &previous)
-				}
-			}
-			if len(previous.Apps) == 0 {
-				if b, e := os.ReadFile(filepath.Join(seedRoot, s.ID+".json")); e == nil {
-					previous.Apps, _ = parseCatalog(b, "json", s.ID)
-				}
-			}
 			groups[i] = previous.Apps
-			statuses[i] = sourceStatus{s.ID, "cached", len(previous.Apps)}
+			statuses[i] = sourceStatus{s.ID, "cached", uniqueAppIDs(previous.Apps)}
+			if coolingDown(root, s, time.Now()) {
+				statuses[i].Status = "rate_limited"
+				return
+			}
 			req, e := http.NewRequestWithContext(ctx, "GET", "https://raw.githubusercontent.com"+s.Path, nil)
 			if e != nil {
 				return
@@ -249,7 +387,12 @@ func loadCatalog(parent context.Context) (catalogResult, error) {
 				return
 			}
 			defer res.Body.Close()
-			if res.StatusCode == 304 {
+			if res.StatusCode == 429 || (res.StatusCode == 503 && res.Header.Get("Retry-After") != "") {
+				deferSource(root, s, res, time.Now())
+				statuses[i].Status = "rate_limited"
+				return
+			}
+			if res.StatusCode == 304 && previous.ETag != "" && len(previous.Apps) > 0 {
 				statuses[i].Status = "unchanged"
 				return
 			}
@@ -259,6 +402,7 @@ func loadCatalog(parent context.Context) (catalogResult, error) {
 			}
 			b, e := io.ReadAll(io.LimitReader(res.Body, 2*1024*1024+1))
 			if e != nil {
+				statuses[i].Status = "source_unavailable"
 				return
 			}
 			apps, e := parseCatalog(b, s.Format, s.ID)
@@ -266,32 +410,16 @@ func loadCatalog(parent context.Context) (catalogResult, error) {
 				statuses[i].Status = "invalid_update_kept_previous"
 				return
 			}
-			if len(previous.Apps) > 30 && len(apps)*100 < len(previous.Apps)*60 {
+			if count := uniqueAppIDs(previous.Apps); count > 30 && uniqueAppIDs(apps)*100 < count*60 {
 				statuses[i].Status = "large_removal_kept_previous"
 				return
 			}
 			groups[i] = apps
-			statuses[i] = sourceStatus{s.ID, "updated", len(apps)}
+			statuses[i] = sourceStatus{s.ID, "updated", uniqueAppIDs(apps)}
 			if root != "" {
-				cache := sourceCache{ETag: res.Header.Get("ETag"), Checked: time.Now().UTC().Format(time.RFC3339), Apps: apps}
-				b, e := json.Marshal(cache)
-				if e == nil && os.MkdirAll(root, 0700) == nil {
-					f, e := os.CreateTemp(root, ".catalog-")
-					if e == nil {
-						tmp := f.Name()
-						_, e = f.Write(b)
-						if e == nil {
-							e = f.Sync()
-						}
-						closeErr := f.Close()
-						if e == nil && closeErr == nil {
-							e = os.Rename(tmp, path)
-						}
-						if e != nil || closeErr != nil {
-							_ = os.Remove(tmp)
-							statuses[i].Status = "updated_cache_write_failed"
-						}
-					}
+				cache := sourceCache{Revision: 2, ETag: res.Header.Get("ETag"), Checked: time.Now().UTC().Format(time.RFC3339), Apps: apps}
+				if storeCatalogFile(path, cache) != nil {
+					statuses[i].Status = "updated_cache_write_failed"
 				}
 			}
 		}(i, src)

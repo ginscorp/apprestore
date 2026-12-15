@@ -93,12 +93,13 @@ import UniformTypeIdentifiers
             work.battery.mac=snapshot
             work.battery.phone=snapshot
             work.battery.devices=[batteryDevice]
-            work.battery.points=(0..<30).map { index in
+            let readings=(0..<30).map { index in
                 var point=reading
                 point.full_mah=3150-Double(index)*1.7
                 point.cycles=155+Double(index)
                 return BatteryPoint(id:Int64(index),date:date.addingTimeInterval(Double(index-29)*86400),reading:point)
             }
+            work.battery.setDemoHistory(readings)
             work.battery.status="Synthetic demo data · no device connected"
         }
         work.tab = .overview

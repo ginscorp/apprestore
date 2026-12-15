@@ -8,7 +8,17 @@ struct BatteryHistoryCard:View {
     @StateObject private var state=HistoryChartState()
     private var points:[BatteryPoint]{monitor.dailyPoints.filter{value($0) != nil}}
     private var unit:String{monitor.chartMetric=="full" ? L("мА·ч"):monitor.chartMetric=="health" ? "%":L("Циклы")}
-    private var selected:BatteryPoint?{guard let date=state.date else{return points.last};return points.min{abs($0.date.timeIntervalSince(date))<abs($1.date.timeIntervalSince(date))}}
+    private var selected:BatteryPoint? {
+        let series=points
+        guard let date=state.date else{return series.last}
+        return nearest(series,date)
+    }
+    private func nearest(_ series:[BatteryPoint],_ date:Date)->BatteryPoint? {
+        let i=BatteryMonitor.lowerBound(series,date:date)
+        if i==0 {return series.first}
+        if i==series.count {return series.last}
+        return date.timeIntervalSince(series[i-1].date)<=series[i].date.timeIntervalSince(date) ? series[i-1]:series[i]
+    }
     private var domain:ClosedRange<Double>{let values=points.compactMap(value),lo=values.min() ?? 0,hi=values.max() ?? 1;let pad=max((hi-lo)*0.15,monitor.chartMetric=="health" ? 1:max(hi*0.015,1));return max(0,lo-pad)...(hi+pad)}
     private var dates:ClosedRange<Date>{let a=points.first?.date ?? Date(),b=points.last?.date ?? a;return b.timeIntervalSince(a)<86400 ? a.addingTimeInterval(-43200)...b.addingTimeInterval(43200):a...b}
     var body:some View {
@@ -30,8 +40,9 @@ struct BatteryHistoryCard:View {
         .onChange(of:monitor.chartMetric){_,_ in state.date=nil}.onChange(of:monitor.period){_,_ in state.date=nil}.onChange(of:monitor.historyID){_,_ in state.date=nil}.onChange(of:monitor.scope){_,_ in state.date=nil}
     }
     private var plot:some View {
-        Chart {
-            ForEach(points){p in if let v=value(p){
+        let plotted=points
+        return Chart {
+            ForEach(plotted){p in if let v=value(p){
                 LineMark(x:.value(L("Дата"),p.date),y:.value(unit,v)).foregroundStyle(by:.value(L("Батарея"),series(p))).lineStyle(StrokeStyle(lineWidth:2.5)).interpolationMethod(.linear)
                 PointMark(x:.value(L("Дата"),p.date),y:.value(unit,v)).foregroundStyle(by:.value(L("Батарея"),series(p))).symbolSize(32)
             }}
@@ -40,7 +51,20 @@ struct BatteryHistoryCard:View {
         .chartYAxis{AxisMarks(position:.leading,values:.automatic(desiredCount:5)){AxisGridLine(stroke:StrokeStyle(lineWidth:0.5,dash:[3,4]));AxisValueLabel()}}
         .chartXAxis{AxisMarks(values:.automatic(desiredCount:5)){AxisGridLine(stroke:StrokeStyle(lineWidth:0.4));if dates.upperBound.timeIntervalSince(dates.lowerBound)<60*86400{AxisValueLabel(format:.dateTime.day().month(.abbreviated).locale(interface.locale))}else{AxisValueLabel(format:.dateTime.month(.abbreviated).year(.twoDigits).locale(interface.locale))}}}
         .chartLegend(position:.bottom,alignment:.leading)
-        .chartOverlay{proxy in GeometryReader{geometry in Rectangle().fill(.clear).contentShape(Rectangle()).onContinuousHover{phase in switch phase{case .active(let location):if let anchor=proxy.plotFrame{let frame=geometry[anchor];if frame.contains(location){state.date=proxy.value(atX:location.x-frame.minX,as:Date.self)}};case .ended:state.date=nil}}}}
+        .chartOverlay{proxy in
+            GeometryReader{geometry in
+                Rectangle().fill(.clear).contentShape(Rectangle()).onContinuousHover{phase in
+                    var next:Date?
+                    if case .active(let location)=phase,let anchor=proxy.plotFrame {
+                        let frame=geometry[anchor]
+                        if frame.contains(location),let date=proxy.value(atX:location.x-frame.minX,as:Date.self) {
+                            next=nearest(plotted,date)?.date
+                        }
+                    }
+                    if next != state.date {state.date=next}
+                }
+            }
+        }
     }
     private func value(_ p:BatteryPoint)->Double?{monitor.chartMetric=="health" ? p.reading.health:monitor.chartMetric=="cycles" ? p.reading.cycles:p.reading.full_mah}
     private func series(_ p:BatteryPoint)->String{L("Батарея")+" "+String(monitor.packIndexes[p.reading.pack_hash ?? "unknown"] ?? 1)}

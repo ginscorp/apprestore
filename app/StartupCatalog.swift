@@ -6,6 +6,7 @@ enum StartupCatalog {
         let name: String
         var aliases: [String]?
         var category: String?
+        var icon: String?
     }
 
     private struct Source: Decodable { let apps: [Entry] }
@@ -21,7 +22,7 @@ enum StartupCatalog {
         var statuses: [CatalogStatus] = []
         for source in sources {
             let filename = source + ".json"
-            let saved = cache.flatMap { read($0.appendingPathComponent(filename), source: source) }
+            let saved = cache.flatMap { read($0.appendingPathComponent(filename), source: source, cached: true) }
             let entries = saved ?? read(seed.appendingPathComponent(filename), source: source) ?? []
             if !entries.isEmpty {
                 statuses.append(CatalogStatus(source: source, status: saved == nil ? "bundled" : "cached", count: entries.count))
@@ -34,14 +35,15 @@ enum StartupCatalog {
                 let aliases = old.aliases + entry.aliases.filter { !old.aliases.contains($0) }
                 let sources = old.sources + entry.sources.filter { !old.sources.contains($0) }
                 merged[entry.id] = CatalogApp(id: old.id, name: old.name, aliases: aliases,
-                    sources: sources.sorted(), category: old.category.isEmpty ? entry.category : old.category)
+                    sources: sources.sorted(), category: old.category.isEmpty ? entry.category : old.category, icon: old.icon ?? entry.icon)
             }
         }
         return CatalogPayload(apps: merged.values.sorted { $0.id < $1.id }, status: statuses)
     }
 
-    private static func read(_ url: URL, source: String) -> [CatalogApp]? {
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+    private static func read(_ url: URL, source: String, cached: Bool = false) -> [CatalogApp]? {
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({ $0.isRegularFile == true && $0.isSymbolicLink != true }) == true,
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
               (1...4 * 1024 * 1024).contains(size), let data = try? Data(contentsOf: url),
               data.count <= 4 * 1024 * 1024, let entries = try? JSONDecoder().decode(Source.self, from: data).apps,
               (1...10_000).contains(entries.count) else { return nil }
@@ -52,9 +54,9 @@ enum StartupCatalog {
             for alias in (entry.aliases ?? []).prefix(100).map(clean) where !alias.isEmpty && !aliases.contains(alias) {
                 aliases.append(alias)
             }
-            return CatalogApp(id: entry.id, name: name, aliases: aliases, sources: [source], category: clean(entry.category ?? ""))
+            return CatalogApp(id: entry.id, name: name, aliases: aliases, sources: [source], category: clean(entry.category ?? ""), icon: source == "back-to-iphone" ? entry.icon : nil)
         }
-        return apps.isEmpty ? nil : apps
+        return apps.isEmpty || (cached && apps.count != entries.count) ? nil : apps
     }
 
     private static func clean(_ text: String) -> String {

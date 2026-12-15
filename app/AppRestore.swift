@@ -53,6 +53,12 @@ final class EngineBridge: @unchecked Sendable {
             }
         }
     }
+    func catalog() async throws -> CatalogPayload {
+        defer { stop() }
+        let value = try await call(["action":"catalog"])
+        return try JSONDecoder().decode(CatalogPayload.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+
     func stop() {
         lock.lock(); let running = child; child = nil; lock.unlock()
         // EOF normally runs the helper's cleanup; termination is a bounded fallback.
@@ -118,23 +124,103 @@ final class USBBridge: @unchecked Sendable {
     }
 }
 
+// Keep the expensive locale-aware ordering and alias normalization out of
+// the keystroke path. Search is a stable subsequence of the chosen order.
+private struct CatalogIndex {
+    let order: CatalogSort
+    let ordered: [CatalogApp]
+    private let keys: [String]
+    private let offsets: [Int64:Int]
+
+    init(_ apps: [CatalogApp], order: CatalogSort) {
+        self.order = order
+        let ordered = order.order(apps)
+        self.ordered = ordered
+        keys = ordered.map { $0.searchable.precomposedStringWithCanonicalMapping }
+        var offsets = Dictionary<Int64,Int>(minimumCapacity: ordered.count)
+        for i in ordered.indices where offsets[ordered[i].id] == nil { offsets[ordered[i].id]=i }
+        self.offsets=offsets
+    }
+
+    func app(_ id:Int64) -> CatalogApp? { offsets[id].map { ordered[$0] } }
+
+    func results(_ query: String, section: String) -> [CatalogApp] {
+        let all = section == "Все приложения"
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "online", with: "онлайн").precomposedStringWithCanonicalMapping
+        if all && q.isEmpty { return ordered }
+        var results=[CatalogApp]()
+        for i in ordered.indices {
+            if !all && ordered[i].category != section {continue}
+            if !q.isEmpty && keys[i].range(of:q,options:.literal) == nil {continue}
+            results.append(ordered[i])
+        }
+        return results
+    }
+}
+
 @MainActor final class AppModel: ObservableObject {
-    @Published var apps: [CatalogApp] = [] { didSet { updateFiltered() } }
+    private var catalogIndex = CatalogIndex([], order: .nameAscending)
+    private var preparedIndex: CatalogIndex?
+    @Published var apps: [CatalogApp] = [] {
+        didSet {
+            catalogIndex = preparedIndex ?? CatalogIndex(apps, order: sort)
+            preparedIndex = nil
+            updateFiltered()
+        }
+    }
     @Published var statuses: [CatalogStatus] = []
+    @Published private(set) var catalogAttempt: Date?
+    @Published private(set) var catalogFailed = false
+    @Published private(set) var recentIDs = Set<Int64>()
+    @Published var onlyRecent = false { didSet { updateFiltered() } }
+    private var changes = CatalogChanges()
+    private var catalogStarted = false
+    private var catalogReady = false
+    var catalogCurrent: Bool {
+        !catalogFailed && statuses.count == CatalogChanges.feeds.count &&
+        statuses.allSatisfy { $0.checked && $0.persisted }
+    }
+    private func persistChanges() {
+        guard !preview, let data = try? JSONEncoder().encode(changes) else { return }
+        UserDefaults.standard.set(data, forKey: CatalogChanges.key)
+    }
+    func markCatalogRead() {
+        changes.markRead()
+        recentIDs = []
+        onlyRecent = false
+        persistChanges()
+    }
+    func showNewApps() {
+        search = ""
+        section = "Все приложения"
+        onlyRecent = true
+        if let selected, !recentIDs.contains(selected) { self.selected = nil }
+    }
+    func refreshIfDue() async {
+        guard catalogReady, CatalogCheckPolicy.due(last: catalogAttempt, successful: catalogCurrent) else { return }
+        await refresh()
+    }
     @Published var search = "" { didSet { updateFiltered() } }
-    @Published var selected: Int64?
+    @Published var selected: Int64? {
+        didSet {
+            guard oldValue != selected else{return}
+            licenseChecked=nil;availableVersion="";checkDiagnostic=""
+            invalidateConfirmations()
+        }
+    }
     @Published var busy = false
     @Published private(set) var catalogRefreshing = false
     var diagnosticCollectionPaused = false
     @Published var message: UIMessage = "Проверяем обновления каталогов…"
-    @Published var account = ""
+    @Published var account = "" {didSet{if account != oldValue {invalidateConfirmations();licenseChecked=nil;availableVersion="";checkDiagnostic=""}}}
     @Published var needsCode = false
     @Published var licenseChecked: Int64?
     @Published var availableVersion = ""
-    @Published var packagePath = ""
+    @Published var packagePath = "" {didSet{if oldValue != packagePath {invalidateConfirmations()}}}
     @Published var packageApp: Int64?
     @Published var devices: [Device] = []
-    @Published var target = ""
+    @Published var target = "" {didSet{if oldValue != target {invalidateConfirmations()}}}
     @Published var sourceApps: [DeviceApp] = []
     @Published var showTransfer = false
     @Published var confirmInstall = false
@@ -148,37 +234,97 @@ final class USBBridge: @unchecked Sendable {
     @Published var lastOperation: UIMessage = ""
     @Published var checkDiagnostic = ""
     @Published var compatibility:PackageCompatibility?
-    private var preparedTarget=""
+    private var preparedInstall:(device:String,id:Int64,path:String)?
+    private var requestedApp:Int64?
+    func invalidateConfirmations() {
+        preparedInstall=nil;requestedApp=nil
+        if compatibility != nil {compatibility=nil}
+        if confirmInstall {confirmInstall=false}
+        if confirmAcquire {confirmAcquire=false}
+    }
+    func requestAcquisition() {
+        guard !preview,!busy,!account.isEmpty,let id=selected else{return}
+        requestedApp=id
+        confirmAcquire=true
+    }
     init(preview: Bool = false) { self.preview = preview; self.media = CatalogMedia(preview:preview) }
     let engine = EngineBridge()
+    let catalogEngine = EngineBridge()
     let usb = USBBridge()
-    var selectedApp: CatalogApp? { apps.first { $0.id == selected } }
+    var selectedApp: CatalogApp? { selected.flatMap { catalogIndex.app($0) } }
     @Published private(set) var filtered: [CatalogApp] = []
     private func updateFiltered() {
-        let q = search.trimmingCharacters(in:.whitespacesAndNewlines).lowercased().replacingOccurrences(of:"online",with:"онлайн")
-        let queried = q.isEmpty ? apps : apps.filter { $0.searchable.contains(q) }
-        let categorized = section == "Все приложения" ? queried : queried.filter { $0.category == section }
-        filtered = sort.order(categorized)
+        if catalogIndex.order != sort { catalogIndex = CatalogIndex(apps, order: sort) }
+        let matches = catalogIndex.results(search, section: section)
+        filtered = onlyRecent ? matches.filter { recentIDs.contains($0.id) } : matches
+    }
+
+    // Only the background refresh owns this replacement. Keep entries that
+    // the user added while the index was being built.
+    @discardableResult
+    func applyCatalog(_ result: CatalogPayload, initial: Bool) async -> Bool {
+        let order = sort
+        let prepared = await Task.detached(priority: .userInitiated) {
+            CatalogIndex(result.apps, order: order)
+        }.value
+        guard !Task.isCancelled, initial ? apps.isEmpty : (!busy && account.isEmpty) else { return false }
+        let previous = changes
+        changes.observe(result.apps, complete: !initial && result.status.count == CatalogChanges.feeds.count && result.status.allSatisfy { $0.checked })
+        if changes != previous { persistChanges() }
+        let newIDs = changes.unread.intersection(result.apps.map(\.id))
+        if newIDs != recentIDs { recentIDs = newIDs }
+        if onlyRecent && newIDs.isEmpty { onlyRecent = false }
+        let added = apps.filter { app in
+            prepared.app(app.id) == nil &&
+            (app.sources.contains("Добавлен вручную") || app.sources.contains("Твой iPhone"))
+        }
+        let next = result.apps + added
+        if apps != next {
+            if added.isEmpty && sort == order { preparedIndex = prepared }
+            apps = next
+        }
+        if let selected, catalogIndex.app(selected) == nil { self.selected = nil }
+        if onlyRecent { updateFiltered() }
+        statuses = result.status
+        media.setCatalog(apps)
+        return true
     }
     func decode<T:Decodable>(_ type:T.Type,_ object:Any) throws -> T { try JSONDecoder().decode(type,from:JSONSerialization.data(withJSONObject:object)) }
-    func refresh() async {
-        guard !catalogRefreshing && account.isEmpty, !preview else { return }
+    func refresh(starting: Bool = false) async {
+        guard !catalogRefreshing, !busy, account.isEmpty, !preview else { return }
         catalogRefreshing = true
         defer { catalogRefreshing = false }
-        do { let data = try await engine.call(["action":"catalog"]); let result = try decode(CatalogPayload.self,data)
+        do {
+            // Public metadata uses its own short-lived helper. A login or a
+            // confirmed installation that began meanwhile takes priority.
+            let result = try await catalogEngine.catalog()
+            guard await applyCatalog(result, initial: false) else { return }
+            catalogAttempt = Date()
+            catalogFailed = false
+            if !diagnosticCollectionPaused {
+                if statuses.contains(where: { !$0.persisted }) {
+                    message = "Каталог обновлен, но часть данных не удалось сохранить."
+                } else if !catalogCurrent {
+                    message = "Каталог готов. Часть источников доступна из сохраненной копии."
+                } else {
+                    message = .format("Каталоги обновлены: %@ приложений.", [String(result.apps.count)])
+                }
+            }
+            if !starting {
+                let latest = recentIDs
+                Task { [media] in
+                    await media.warm(result.apps, all: true, priority: latest)
+                }
+            }
+        } catch {
             guard !Task.isCancelled else { return }
-            let incoming = Set(result.apps.map(\.id))
-            let added = apps.filter { app in
-                !incoming.contains(app.id) && (app.sources.contains("Добавлен вручную") || app.sources.contains("Твой iPhone"))
-            }
-            apps = result.apps + added
-            statuses = result.status
-            media.setCatalog(apps)
-            let fallback = statuses.contains { !["updated","unchanged"].contains($0.status) }
+            catalogAttempt = Date()
+            catalogFailed = true
             if !busy && account.isEmpty && !diagnosticCollectionPaused {
-                message = fallback ? "Каталог готов. Часть источников доступна из сохраненной копии." : .format("Каталоги обновлены: %@ приложений.",[String(apps.count)])
+                if apps.isEmpty { fail(error) }
+                else { message = "Не удалось обновить каталог. Показаны сохраненные данные." }
             }
-        } catch { if !Task.isCancelled && !busy && account.isEmpty && !diagnosticCollectionPaused { fail(error) } }
+        }
     }
     func login(email:String,password:String,code:String) async {
         guard !busy && !preview else {return}; lastOperation = "Вход в App Store"; busy = true; message = "Входим в App Store…"; defer { busy = false }
@@ -187,11 +333,11 @@ final class USBBridge: @unchecked Sendable {
     }
     func check() async {
         checkDiagnostic = ""
-        guard let id = selected, !account.isEmpty, !busy else {return}; let checkedName = selectedApp?.name ?? String(id); lastOperation = .format("Проверка «%@»",[checkedName]); busy = true;licenseChecked = nil;message = "Apple проверяет право на загрузку…";defer{busy = false}
-        do { let data = try await engine.call(["action":"check","app_id":id]);licenseChecked = id;availableVersion = data["version"] as? String ?? "";media.recordVersion(id:id,version:availableVersion);message = .format("Apple разрешает загрузку %@. Версия: %@.",[checkedName,availableVersion.isEmpty ? "—" : availableVersion]) } catch { fail(error) }
+        guard let id = selected, !preview, !account.isEmpty, !busy else {return}; let checkedName = selectedApp?.name ?? String(id); lastOperation = .format("Проверка «%@»",[checkedName]); busy = true;licenseChecked = nil;message = "Apple проверяет право на загрузку…";defer{busy = false}
+        do { let data = try await engine.call(["action":"check","app_id":id]);guard selected == id else{message="Выбери приложение";return};licenseChecked = id;availableVersion = data["version"] as? String ?? "";await media.recordVersion(id:id,version:availableVersion);guard selected==id else{message="Выбери приложение";return};message = .format("Apple разрешает загрузку %@. Версия: %@.",[checkedName,availableVersion.isEmpty ? "—" : availableVersion]) } catch { fail(error) }
     }
     func acquire() async {
-        guard let id = selected,!busy else{return};busy = true;message = "Получаем бесплатное приложение в App Store…";defer{busy = false}
+        guard !preview,!account.isEmpty,let id=selected,id==requestedApp,!busy else{return};requestedApp=nil;busy = true;message = "Получаем бесплатное приложение в App Store…";defer{busy = false}
         do {_ = try await engine.call(["action":"acquire","app_id":id,"confirmed":true]);message = "Бесплатное приложение добавлено в покупки. Проверь доступность."}catch{fail(error)}
     }
     func download() async {
@@ -204,39 +350,54 @@ final class USBBridge: @unchecked Sendable {
         do {let data = try await engine.call(["action":"download","app_id":id,"confirmed":true]);guard data["license_ready"] as? Bool == true else {throw BridgeError(code:"license_data_missing")};packagePath = data["path"] as? String ?? "";packageApp = id;cacheUsed = data["cache_used"] as? Bool ?? false;cacheStored = data["cache_stored"] as? Bool ?? false;Task {await media.backupNow()};message = "Пакет загружен, лицензия Apple подготовлена и проверена. Можно установить на выбранный iPhone."}catch{fail(error)}
     }
     func scanDevices() async {
-        guard !busy else{return};busy = true;defer{busy = false}
+        guard !preview,!busy else{return};busy = true;defer{busy = false}
         do {let data = try await usb.call(["action":"devices"]);devices = try decode([Device].self,data["devices"] ?? []);if !devices.contains(where:{$0.udid == target}){target = devices.count == 1 ? devices[0].udid : ""};message = devices.isEmpty ? "Подключи iPhone кабелем и разблокируй его." : "Выбери iPhone для работы."}catch{fail(error)}
     }
     func readSource() async {
-        guard !target.isEmpty,!busy else{return};busy = true;defer{busy = false}
+        guard !preview,!target.isEmpty,!busy else{return};busy = true;defer{busy = false}
         do{let data = try await usb.call(["action":"apps","udid":target]);sourceApps = try decode([DeviceApp].self,data["apps"] ?? []);showTransfer = true;message = "Список с iPhone прочитан. Выбери приложение для повторной загрузки."}catch{fail(error)}
     }
     func chooseSource(_ app:DeviceApp){
         if let id = app.app_id {
-            if !apps.contains(where:{$0.id == id}){apps.append(CatalogApp(id:id,name:app.name,aliases:[app.name],sources:["Твой iPhone"],category:"С устройства"))}
-            selected = id;search = "";licenseChecked = nil;message = .format("Выбрано %@. Войди в Apple ID, которому принадлежит приложение. Затем подключи целевой iPhone.",[app.name])
-        }else{search = app.name;message = "iPhone не сообщил App ID. Подбери точную запись по названию или введи App ID."}
+            if !apps.contains(where:{$0.id == id}){apps.append(CatalogApp(id:id,name:app.name,aliases:[app.name],sources:["Твой iPhone"],category:"С устройства"));media.setCatalog(apps)}
+            section = "Все приложения";selected = id;search = "";licenseChecked = nil;message = .format("Выбрано %@. Войди в Apple ID, которому принадлежит приложение. Затем подключи целевой iPhone.",[app.name])
+        }else{section = "Все приложения";selected = nil;search = app.name;message = "iPhone не сообщил App ID. Подбери точную запись по названию или введи App ID."}
+        onlyRecent = false
         showTransfer = false
     }
     func prepareInstall() async {
-        guard !target.isEmpty,!packagePath.isEmpty,packageApp==selected,!busy else{return}
+        guard !preview,!busy,!target.isEmpty,!packagePath.isEmpty,!account.isEmpty,
+              let id=selected,packageApp==id else{return}
+        guard devices.contains(where:{$0.udid==target && $0.paired}) else{fail(BridgeError(code:"not_paired"));return}
+        let phone=target,path=packagePath
+        invalidateConfirmations()
         busy=true;defer{busy=false}
         do {
-            let result=try await usb.call(["action":"package_check","udid":target,"path":packagePath])
-            compatibility=try decode(PackageCompatibility.self,result);preparedTarget=target;confirmInstall=true
-        }catch{compatibility=nil;fail(error)}
+            let result=try await usb.call(["action":"package_check","udid":phone,"path":path])
+            guard target==phone,packagePath==path,selected==id,packageApp==id,
+                  devices.contains(where:{$0.udid==phone && $0.paired}) else{throw BridgeError(code:"installation_plan_changed")}
+            let checked=try decode(PackageCompatibility.self,result)
+            guard checked.compatible,!checked.bundle.isEmpty else{throw BridgeError(code:"invalid_response")}
+            compatibility=checked
+            preparedInstall=(phone,id,path)
+            confirmInstall=true
+        } catch {invalidateConfirmations();fail(error)}
     }
     func install() async {
-        guard !target.isEmpty,!packagePath.isEmpty,packageApp==selected,!busy,let compatibility,target==preparedTarget else{return}
+        guard !preview,!busy,!account.isEmpty,let compatibility,let preparedInstall,
+              packageApp==selected,selected==preparedInstall.id,target==preparedInstall.device,packagePath==preparedInstall.path,
+              devices.contains(where:{$0.udid==target && $0.paired}) else{return}
+        invalidateConfirmations()
         busy=true;message="Устанавливаем на выбранный iPhone…";defer{busy=false}
         do {
             let binding=try JSONSerialization.jsonObject(with:JSONEncoder().encode(compatibility))
-            _=try await usb.call(["action":"install","udid":target,"path":packagePath,"confirmed":true,"compatibility":binding])
+            let result=try await usb.call(["action":"install","udid":target,"path":packagePath,"confirmed":true,"compatibility":binding])
+            guard result["installed"] as? Bool == true,result["bundle"] as? String == compatibility.bundle else{throw BridgeError(code:"invalid_response")}
             message="iPhone подтвердил установку. Открой приложение на телефоне и проверь запуск."
         }catch{fail(error)}
     }
     func end() async {
-        guard !busy else{return};busy = true
+        guard !preview,!busy else{return};busy = true
         var cleanupOK = true
         do {_ = try await engine.call(["action":"close"])} catch {cleanupOK = false}
         engine.stop();account = "";needsCode = false;licenseChecked = nil;packagePath = "";packageApp = nil;sourceApps = [];devices = [];target = "";message = cleanupOK ? "Сеанс закрыт. Временная загрузка удалена." : "Сеанс закрыт. Удаление временного пакета нужно проверить.";busy = false
@@ -279,11 +440,20 @@ final class USBBridge: @unchecked Sendable {
         message = .sequence((lastOperation.isEmpty ? [] : [lastOperation, .literal(": ")]) + [.key(extra[code] ?? texts[code] ?? "Операция не завершена."), .literal(" [\(code)]")])
     }
     func startup() async {
-        await refresh()
-        guard !preview, !Task.isCancelled else { return }
-        await media.backupNow()
+        if preview { await media.loadCachedMetadata(); return }
+        if catalogStarted { await refreshIfDue(); return }
+        catalogStarted = true
+        defer { if Task.isCancelled { catalogStarted = false } }
+        await media.loadCachedMetadata()
+        await refresh(starting: true)
+        catalogReady = true
         guard !Task.isCancelled else { return }
-        await media.warm(apps,all:true)
+        await media.seedBundledIcons()
+        guard !Task.isCancelled else { return }
+        let publicApps = apps.filter { !CatalogChanges.feeds.isDisjoint(with: $0.sources) }
+        await media.warm(publicApps, all: true, priority: recentIDs)
+        guard !Task.isCancelled else { return }
+        await media.backupNow()
     }
     func loadBundledPreview() {
         guard let url=Bundle.main.resourceURL?.appendingPathComponent("Demo/catalog.json"),
@@ -300,13 +470,13 @@ final class USBBridge: @unchecked Sendable {
 
     func loadStartupCatalog() async {
         if preview { loadBundledPreview(); return }
+
         guard apps.isEmpty, let seed = Bundle.main.resourceURL?.appendingPathComponent("Catalog") else { return }
         let cache = preview ? nil : StartupCatalog.cacheDirectory
         let local = await Task.detached(priority: .userInitiated) { StartupCatalog.load(seed: seed, cache: cache) }.value
         guard !Task.isCancelled, apps.isEmpty, !local.apps.isEmpty else { return }
-        apps = local.apps
-        statuses = local.status
-        media.setCatalog(apps, seedIcons: false)
+        if !preview { changes = CatalogChanges.saved(in: .standard) }
+        await applyCatalog(local, initial: true)
         if preview {
             message = "Предпросмотр интерфейса · данные каталога из сборки"
         }

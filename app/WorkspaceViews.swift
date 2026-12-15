@@ -12,8 +12,17 @@ struct WorkspaceContent:View {
     }
     private var content:some View {
         VStack(alignment:.leading,spacing:0){
-            HStack(spacing:14){Image(systemName:work.tab.symbol).font(.largeTitle).foregroundStyle(.tint);VStack(alignment:.leading,spacing:4){Text(work.tab.title).font(.title.bold());Text(subtitle).font(.callout).foregroundStyle(.secondary)};Spacer()}.padding(24)
-            Divider()
+            if work.tab != .overview {
+                HStack(spacing:14) {
+                    WorkspaceGlyph(tab:work.tab,size:42)
+                    VStack(alignment:.leading,spacing:4){
+                        Text(work.tab.title).font(.system(size:22,weight:.bold,design:.rounded))
+                        Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }.padding(.horizontal,24).padding(.vertical,18)
+                Divider()
+            }
             Group {switch work.tab {
             case .overview:overview
             case .battery:BatteryWorkspace(monitor:work.battery)
@@ -30,28 +39,109 @@ struct WorkspaceContent:View {
             case .catalog:EmptyView()
             }}.frame(maxWidth:.infinity,alignment:.topLeading)
             Divider()
-            HStack{if work.busy{ProgressView(value:work.fraction).frame(width:90)};Text(work.tab == .battery ? L("История батареи хранится отдельно от публичного кеша."):work.tab == .overview ? L("Технические сведения обновляются автоматически и сохраняются локально."):work.status.text).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3);Spacer();if work.busy && work.canCancel{Button(L("Отменить")){model.usb.cancel()}};if !work.lastDirectory.isEmpty{Button(L("Показать в Finder")){NSWorkspace.shared.selectFile(nil,inFileViewerRootedAtPath:work.lastDirectory)}}}.padding(14)
+            HStack{if work.busy{ProgressView(value:work.fraction).frame(width:90)};Text(work.tab == .battery ? L("История батареи хранится отдельно от публичного кеша."):work.tab == .overview && !work.busy && [L("Выбери действие. Личные данные автоматически не читаются."),L("Личные сведения закрыты. Общий каталог сохранен.")].contains(work.status.text) ? L("Технические сведения обновляются автоматически и сохраняются локально."):work.status.text).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3);Spacer();if work.busy && work.canCancel{Button(L("Отменить")){model.usb.cancel()}};if !work.lastDirectory.isEmpty{Button(L("Показать в Finder")){NSWorkspace.shared.selectFile(nil,inFileViewerRootedAtPath:work.lastDirectory)}}}.padding(14)
         }
         .sheet(isPresented:$work.showConfirmation){VStack(alignment:.leading,spacing:20){Text(work.confirmationTitle).font(.title2.bold());Text(work.confirmationDetail).textSelection(.enabled);HStack{Button(L("Отменить")){work.discardPlan()};Spacer();Button(L("Продолжить")){Task{await work.commitPlan()}}.buttonStyle(.borderedProminent)}}.padding(28).frame(width:540).interactiveDismissDisabled()}
         .confirmationDialog(L("Восстановить очередь на выбранном iPhone?"),isPresented:$work.showQueueConfirmation,titleVisibility:.visible){Button(L("Восстановить")){Task{await work.restoreQueue()}}}message:{Text((work.device?.name ?? "iPhone")+" · iOS "+(work.device?.ios ?? "")+"\n"+work.queue.map(\.name).joined(separator:", ")+"\n"+L("Для каждого приложения Apple проверит доступ текущего аккаунта. Платные покупки и автоматическое получение лицензий отключены."))}
     }
-    private var subtitle:String {if work.tab == .overview{return L("Устройство, свободная память и состояние батареи.")};if work.tab == .battery{return L("Заряд, емкость и локальная история Mac и iPhone.")};return L(work.tab == .archive ? "Выбранная локальная копия. Данные не отправляются в сеть." : "Выбранное устройство и явное действие для каждого набора данных.")}
+    private var subtitle:String {
+        switch work.tab {
+        case .battery:return L("Заряд, емкость и локальная история Mac и iPhone.")
+        case .installed:return L("Проверь версии и выбери приложение для повторной загрузки.")
+        case .queue:return L("Проверка, загрузка и установка по одному приложению.")
+        case .photos:return L("Выбери фото и видео для сохранения на Mac.")
+        case .documents:return L("Документы приложений с поддержкой обмена файлами.")
+        case .backups:return L("Создай копию или открой уже сохраненную.")
+        case .diagnostics:return L("Отчеты о сбоях и сведения об устройстве.")
+        case .archive:return L("Выбранная локальная копия. Данные не отправляются в сеть.")
+        default:return work.device?.name ?? L("Подключи устройство по кабелю")
+        }
+    }
     private var blocked:Bool{model.busy || work.busy || work.photos.busy || model.preview}
     private func action(_ title:String,_ symbol:String,_ body:@escaping ()async->Void)->some View{Button{Task{await body()}}label:{Label(L(title),systemImage:symbol)}.disabled(blocked)}
     private func note(_ title:String)->some View{Text(L(title)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)}
     private func metric(_ title:String,_ value:String)->some View{GroupBox{VStack(alignment:.leading,spacing:10){Text(L(title)).foregroundStyle(.secondary);Text(value).font(.title2.weight(.semibold)).textSelection(.enabled)}.frame(maxWidth:.infinity,alignment:.leading).padding(8)}}
     private var overview:some View {DeviceOverviewView(work:work,monitor:work.battery)}
+    @ViewBuilder private func noItems(_ tab:WorkspaceTab,title:String,message:String) -> some View {
+        VStack(spacing:14) {
+            WorkspaceGlyph(tab:tab,size:54)
+            Text(L(title)).font(.system(size:20,weight:.semibold,design:.rounded))
+            Text(L(message)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth:355)
+            if tab == .queue {
+                Button(L("Каталог приложений")){work.tab = .catalog}.buttonStyle(.borderedProminent).controlSize(.large)
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(24)
+    }
     private var installed:some View {
-        VStack(alignment:.leading,spacing:14){HStack{action("Прочитать установленные приложения","app.badge"){await work.readInstalled()};TextField(L("Название или bundle ID"),text:$work.installedSearch).textFieldStyle(.roundedBorder)}.padding(.horizontal,24).padding(.top,18)
-            List(work.filteredInstalled){app in HStack(spacing:14){Group{if let image=work.deviceImages[app.bundle]{Image(nsImage:image).resizable().scaledToFill()}else{Image(systemName:"app.fill").resizable().scaledToFit().padding(8).foregroundStyle(.tint)}}.frame(width:48,height:48).clipShape(RoundedRectangle(cornerRadius:11));VStack(alignment:.leading,spacing:4){Text(app.name).font(.headline);Text(app.bundle).font(.caption).foregroundStyle(.secondary).textSelection(.enabled);Text("v"+app.version+" · min iOS "+(app.minimum_ios ?? "—")).font(.caption2).foregroundStyle(.secondary)};Spacer();Button(L("Иконка")){Task{await work.readIcon(app)}}.disabled(blocked);Button(L("В каталоге")){work.findInCatalog(app)}.disabled(blocked || app.app_id==nil)}.padding(.vertical,5)}
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                action("Прочитать установленные приложения","app.badge"){await work.readInstalled()}
+                    .disabled(work.device?.paired != true)
+                TextField(L("Название или bundle ID"),text:$work.installedSearch).textFieldStyle(.roundedBorder)
+            }.padding(.horizontal,24).padding(.top,18)
+            if work.filteredInstalled.isEmpty {
+                noItems(.installed,title:work.installed.isEmpty ? "На устройстве":"Ничего не найдено",
+                        message:work.installed.isEmpty ? (work.device?.paired == true ? "Прочитай список приложений с выбранного устройства.":"Подключи устройство по кабелю"):"Проверь название или идентификатор приложения.")
+            } else {
+                List(work.filteredInstalled){app in
+                    HStack(spacing:14){
+                        Group {
+                            if let image=work.deviceImages[app.bundle] {Image(nsImage:image).resizable().scaledToFill()}
+                            else {Image(systemName:"app.fill").resizable().scaledToFit().padding(8).foregroundStyle(.tint)}
+                        }.frame(width:44,height:44).clipShape(RoundedRectangle(cornerRadius:11))
+                        VStack(alignment:.leading,spacing:4){
+                            Text(app.name).font(.headline)
+                            Text(app.bundle).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text("v"+app.version+" · min iOS "+(app.minimum_ios ?? "—")).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(L("Иконка")){Task{await work.readIcon(app)}}.disabled(blocked)
+                        Button(L("В каталоге")){work.findInCatalog(app)}.disabled(blocked)
+                    }.padding(.vertical,6)
+                }
+            }
         }
     }
-    private var queue:some View {
-        VStack(alignment:.leading,spacing:16){HStack{Button(L("Восстановить")){work.showQueueConfirmation=true}.buttonStyle(.borderedProminent).disabled(blocked || work.queue.isEmpty || model.account.isEmpty || model.target.isEmpty);if work.busy{Button(L("Остановить после текущего")){work.queueStop=true}}else{Button(L("Очистить очередь")){work.queue=[]}}}.padding(.horizontal,24).padding(.top,18)
-            Toggle(L("Разрешить замену уже установленных приложений"),isOn:$work.queueReplaceExisting).disabled(blocked).padding(.horizontal,24)
-            note("Добавляй приложения из карточек каталога. Очередь выполняется последовательно в одном сеансе Apple ID; уже установленные приложения по умолчанию пропускаются.").padding(.horizontal,24)
-            Button(L("Сохранить отчет очереди…")){Task{await work.exportQueue()}}.disabled(blocked || work.queue.isEmpty).padding(.horizontal,24)
-            List($work.queue){$item in HStack{VStack(alignment:.leading){Text(item.name).font(.headline);Text("App ID "+String(item.id)+" · "+item.version).font(.caption).foregroundStyle(.secondary)};Spacer();Text(L(item.state)).foregroundStyle(item.error.isEmpty ? Color.secondary:Color.orange);if !item.error.isEmpty{Text(item.error).font(.caption).textSelection(.enabled)};Toggle(L("Запуск проверен владельцем"),isOn:$item.launchConfirmed).toggleStyle(.checkbox).disabled(blocked || item.state != "Установлено")}}
+    @ViewBuilder private var queue:some View {
+        if work.queue.isEmpty {
+            noItems(.queue,title:"Очередь пуста",message:"Выбери приложение в каталоге и добавь его в очередь восстановления.")
+        } else {
+            VStack(alignment:.leading,spacing:16) {
+                HStack {
+                    if work.busy {
+                        Button(L("Остановить очередь")){work.queueStop=true}.disabled(work.queueStop)
+                    } else {
+                        Button(L("Восстановить")){work.requestQueue()}.buttonStyle(.borderedProminent)
+                            .disabled(blocked || model.account.isEmpty || work.device?.paired != true)
+                        Button(L("Очистить очередь")){work.queue=[];work.queueReplaceExisting=false}.disabled(blocked)
+                    }
+                    Spacer()
+                    Button(L("Сохранить отчет очереди…")){Task{await work.exportQueue()}}.disabled(blocked)
+                }
+                Toggle(L("Разрешить замену уже установленных приложений"),isOn:$work.queueReplaceExisting).disabled(blocked)
+                if !work.busy && (model.account.isEmpty || work.device?.paired != true) {
+                    Label(L(model.account.isEmpty ? "Для восстановления войди в Apple ID.":"Подключи устройство и подтверди доверие."),systemImage:"info.circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                List($work.queue){$item in
+                    HStack(spacing:12){
+                        Image(systemName:item.state == "Установлено" ? "checkmark.circle.fill":item.error.isEmpty ? "circle.dotted":"exclamationmark.triangle")
+                            .foregroundStyle(item.state == "Установлено" ? Color.green:item.error.isEmpty ? Color.secondary:Color.orange)
+                        VStack(alignment:.leading,spacing:5){
+                            Text(item.name).font(.headline)
+                            Text("App ID "+String(item.id)+(item.version.isEmpty ? "":" · "+item.version)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        VStack(alignment:.trailing,spacing:4) {
+                            Text(L(item.state)).foregroundStyle(item.error.isEmpty ? Color.secondary:Color.orange)
+                            if !item.error.isEmpty {Text(item.error).font(.caption).textSelection(.enabled)}
+                            if item.state=="Установлено" {
+                                Toggle(L("Запуск проверен владельцем"),isOn:$item.launchConfirmed).toggleStyle(.checkbox).disabled(blocked)
+                            }
+                        }
+                    }.padding(.vertical,7)
+                }.clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
+            }.padding(24)
         }
     }
     private var diagnostics:some View {
@@ -108,7 +198,7 @@ struct PhotoWorkspace:View {
             Toggle(L("Дополнительно создать JPEG-копии HEIC; оригиналы оставить"),isOn:$photos.jpegCopies).disabled(photos.busy)
             Text(L("Оригиналы сохраняются без перекодирования, Live Photo и сопутствующие файлы — рядом. JPEG — отдельное преобразование с потерями; HDR может измениться.")).font(.caption).foregroundStyle(.secondary)
             if photos.assets.isEmpty && !photos.busy {Text(L(photos.phase=="empty" ? "В доступном DCIM нет файлов":"Нажми «Прочитать медиатеку». iPhone должен быть разблокирован.")).foregroundStyle(.secondary)}
-            ScrollView{LazyVGrid(columns:[GridItem(.adaptive(minimum:160))],spacing:14){ForEach(photos.visible){asset in Button{if photos.selected.contains(asset.id){photos.selected.remove(asset.id)}else{photos.selected.insert(asset.id)}}label:{VStack(alignment:.leading,spacing:8){ZStack{RoundedRectangle(cornerRadius:12).fill(.quaternary);if let image=photos.thumbnails[asset.id]{Image(nsImage:image).resizable().scaledToFit()}else{Image(systemName:asset.source.kind=="video" ? "play.rectangle":"photo")}}.frame(height:120);Text(asset.name).lineLimit(1);if let date=asset.source.created{Text(date.formatted(date:.abbreviated,time:.omitted)).font(.caption2).foregroundStyle(.secondary)};Text(humanSize(asset.bytes)).font(.caption).foregroundStyle(.secondary)}.padding(12).background(Palette.card,in:RoundedRectangle(cornerRadius:16)).overlay(RoundedRectangle(cornerRadius:16).stroke(photos.selected.contains(asset.id) ? Color.accentColor:Color.clear,lineWidth:2))}.buttonStyle(.plain).disabled(photos.busy || asset.bytes==0).onAppear{photos.thumbnail(asset)}}}}
+            ScrollView{LazyVGrid(columns:[GridItem(.adaptive(minimum:160))],spacing:14){ForEach(photos.visible){asset in Button{if photos.selected.contains(asset.id){photos.selected.remove(asset.id)}else{photos.selected.insert(asset.id)}}label:{VStack(alignment:.leading,spacing:8){ZStack{RoundedRectangle(cornerRadius:12).fill(.quaternary);if let image=photos.thumbnails[asset.id]{Image(nsImage:image).resizable().scaledToFit()}else{Image(systemName:asset.source.kind=="video" ? "play.rectangle":"photo")}}.frame(height:120);Text(asset.name).lineLimit(1);if let date=asset.source.created{Text(date.formatted(date:.abbreviated,time:.omitted)).font(.caption2).foregroundStyle(.secondary)};Text(humanSize(asset.bytes)).font(.caption).foregroundStyle(.secondary)}.padding(12).background(Palette.card,in:RoundedRectangle(cornerRadius:16)).overlay(RoundedRectangle(cornerRadius:16).stroke(photos.selected.contains(asset.id) ? Color.accentColor:Color.clear,lineWidth:2))}.buttonStyle(.plain).disabled(photos.busy || asset.bytes==0).onAppear{photos.thumbnail(asset)}.onDisappear{photos.cancelThumbnail(asset)}}}}
             PhoneAlbumSyncView(work:work,sync:work.albumSync)
             HStack{Text(photos.status.text).font(.caption).foregroundStyle(.secondary).lineLimit(3);Spacer();if photos.busy{Group{if photos.loading{ProgressView().controlSize(.small)}else{ProgressView(value:photos.fraction).frame(width:90)}};Button(L("Отменить")){photos.cancel()}};if !photos.lastDirectory.isEmpty{Button(L("Показать в Finder")){NSWorkspace.shared.selectFile(nil,inFileViewerRootedAtPath:photos.lastDirectory)}}}
         }.padding(24)

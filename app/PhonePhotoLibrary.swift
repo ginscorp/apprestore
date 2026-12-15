@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 
-struct PhoneAsset:Identifiable {
+struct PhoneAsset:Identifiable,Sendable {
     let record:USBMediaFile
     let source:MediaSource
     let id:String
@@ -18,7 +18,7 @@ final class MediaReadReply:@unchecked Sendable {
 
 // Starts only on the owner's Read Media Library action. Only selected USB DCIM is exposed.
 @MainActor final class PhonePhotoLibrary:ObservableObject {
-    @Published var assets:[PhoneAsset]=[]
+    @Published var assets:[PhoneAsset]=[] {didSet{updateVisible()}}
     @Published var selected=Set<String>()
     @Published var thumbnails:[String:NSImage]=[:]
     @Published var status:UIMessage="Выбери «Прочитать медиатеку», чтобы открыть фотографии этого iPhone."
@@ -29,11 +29,11 @@ final class MediaReadReply:@unchecked Sendable {
     @Published var lastDirectory=""
     @Published var showConfirmation=false
     @Published var confirmation=""
-    @Published var search=""
-    @Published var kind="all"
-    @Published var filterDates=false
-    @Published var since=Date().addingTimeInterval(-30*86400)
-    @Published var until=Date()
+    @Published var search="" {didSet{updateVisible()}}
+    @Published var kind="all" {didSet{updateVisible()}}
+    @Published var filterDates=false {didSet{updateVisible()}}
+    @Published var since=Date().addingTimeInterval(-30*86400) {didSet{updateVisible()}}
+    @Published var until=Date() {didSet{updateVisible()}}
     @Published var jpegCopies=false
     private let catalogBridge=USBBridge(),thumbnailBridge=USBBridge(),stream=USBMediaStream()
     private var connected=false,udid=""
@@ -45,9 +45,11 @@ final class MediaReadReply:@unchecked Sendable {
     private var previewTask:Task<Void,Never>?
     private var previewEpoch=UUID()
     private var activeStream:String?
-    var visible:[PhoneAsset] {
+    private(set) var visible:[PhoneAsset]=[]
+    private func updateVisible() {
+        guard !assets.isEmpty,!search.isEmpty || kind != "all" || filterDates else{visible=assets;return}
         let start=Calendar.current.startOfDay(for:since),end=Calendar.current.date(byAdding:.day,value:1,to:Calendar.current.startOfDay(for:until)) ?? until
-        return assets.filter{asset in
+        visible=assets.filter{asset in
             (search.isEmpty || asset.name.localizedCaseInsensitiveContains(search)) && (kind=="all" || asset.source.kind==kind) &&
             (!filterDates || (asset.source.created ?? asset.source.modified).map{$0>=start && $0<end} == true)
         }
@@ -58,8 +60,9 @@ final class MediaReadReply:@unchecked Sendable {
         let generation=self.generation;busy=true;loading=true;phase="loading";fraction=0
         status="Разблокируй iPhone. Читаем локальные фото и видео по USB…"
         defer{if self.generation==generation{busy=false;loading=false;startPreviews()}}
+        var all:[String:PhoneAsset]=[:]
         do {
-            var folders=["/DCIM"],seen=Set<String>(),all:[String:PhoneAsset]=[:],index=0,skipped=0
+            var folders=["/DCIM"],seen=Set<String>(),index=0
             while index<folders.count {
                 try cancellation.check();guard self.generation==generation else{throw BridgeError(code:"operation_cancelled")}
                 let folder=folders[index];index+=1;guard seen.insert(folder).inserted else{continue};guard seen.count<=4096 else{throw BridgeError(code:"media_catalog_limit")}
@@ -72,23 +75,45 @@ final class MediaReadReply:@unchecked Sendable {
                     for file in page.files{try file.validate();let item=PhoneAsset(record:file);all[item.id]=item}
                     for child in page.folders{guard child.hasPrefix(folder+"/"),child.utf8.count<=1800 else{throw BridgeError(code:"unsafe_media_path")};folders.append(child)}
                     guard all.count<=100000,folders.count<=4096 else{throw BridgeError(code:"media_catalog_limit")}
-                    skipped+=page.skipped;assets=Array(all.values);status = .format("Читаем каталог по USB. Найдено файлов: %@.",[String(assets.count)])
+                    status = .format("Читаем каталог по USB. Найдено файлов: %@.",[String(all.count)])
                     if !page.has_more{break};offset=page.next_offset;token=page.catalog_token
                 }
             }
-            assets.sort{($0.source.created ?? $0.source.modified ?? .distantPast)>($1.source.created ?? $1.source.modified ?? .distantPast)}
+            let sorted=await Self.sortedAssets(all)
+            guard self.generation==generation else{return}
+            assets=sorted
+            try cancellation.check()
             connected=true;phase=assets.isEmpty ? "empty":"ready"
             status = assets.isEmpty ? .key("В доступном DCIM нет локальных медиафайлов. Оригиналы могут быть только в iCloud; альбомы «С Mac» не относятся к DCIM.") : .format("Медиафайлов по USB: %@. Исходники не изменялись.",[String(assets.count)])
         }catch{
+            guard self.generation==generation else{return}
+            if assets.isEmpty && !all.isEmpty {assets=await Self.sortedAssets(all)}
+            guard self.generation==generation else{return}
             phase=assets.isEmpty ? "error":"partial";connected = !assets.isEmpty
             status = assets.isEmpty ? .key(Self.errorText(error)) : .sequence([.key("Каталог прочитан не полностью. Показаны только найденные файлы. "),.key(Self.errorText(error))])
         }
     }
+    // Emit one stable grid per read, even when only a partial list survived.
+    private static func sortedAssets(_ all:[String:PhoneAsset]) async -> [PhoneAsset] {
+        await Task.detached(priority:.userInitiated) {
+            all.values.sorted { a,b in
+                let l=a.source.created ?? a.source.modified ?? .distantPast
+                let r=b.source.created ?? b.source.modified ?? .distantPast
+                return l==r ? a.id<b.id : l>r
+            }
+        }.value
+    }
     func disconnect(){
         guard !busy else{return};generation=UUID();catalogBridge.cancel();stopPreviews();stream.cancel()
         connected=false;udid="";assets=[];selected=[];thumbnails=[:];pending=nil;lastDirectory="";phase="idle";activeStream=nil;cancellation=MediaCancellation();previewQueue=[];attempted=[];thumbnailOrder=[]
+        search="";kind="all";filterDates=false;showConfirmation=false;confirmation="";fraction=0
+        status="Выбери «Прочитать медиатеку», чтобы открыть фотографии этого iPhone."
     }
     func cancel(){cancellation.cancel();catalogBridge.cancel();stopPreviews();stream.cancel()}
+    func cancelThumbnail(_ asset:PhoneAsset) {
+        guard thumbnails[asset.id]==nil,let i=previewQueue.firstIndex(where:{$0.id==asset.id}) else{return}
+        previewQueue.remove(at:i);attempted.remove(asset.id)
+    }
     func thumbnail(_ asset:PhoneAsset){
         guard (!busy || loading),(connected || loading),asset.source.kind=="image",asset.bytes>0,asset.bytes<=8*1024*1024,thumbnails[asset.id]==nil,attempted.insert(asset.id).inserted else{return}
         previewQueue.append(asset);startPreviews()
@@ -99,7 +124,7 @@ final class MediaReadReply:@unchecked Sendable {
         previewTask=Task{@MainActor in
             defer{if self.previewEpoch==epoch{self.previewTask=nil}}
             while !self.previewQueue.isEmpty,!Task.isCancelled,self.generation==generation,self.previewEpoch==epoch,!self.busy {
-                let item=self.previewQueue.removeFirst()
+                guard let item=self.previewQueue.popLast() else{break}
                 do{
                     let response=try await self.thumbnailBridge.call(["action":"media_preview","udid":self.udid,"path":item.record.path,"fingerprint":item.record.fingerprint])
                     guard self.generation==generation,self.previewEpoch==epoch,!Task.isCancelled,let raw=response["data"] as? String,let data=Data(base64Encoded:raw) else{return}

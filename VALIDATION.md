@@ -1,5 +1,5 @@
-# AppRestore 0.8.15 build 45 validation
+# AppRestore 0.8.17 build 47
 
-The updated public source passed Swift type checking for Apple silicon and 85 Python USB-helper tests using fixtures or mocks. The published edition is based on the 0.8.15 working build, with a synthetic preview and separate data and catalog cache paths. Screenshots illustrate the previous public edition.
+The working build was tested with three public feeds, repeated conditional fetches and offline fallback. This separate public edition uses synthetic preview data and separate storage. Catalog lists and artwork are obtained at runtime in full mode. The preview does not exercise Apple login or USB devices. Live Apple access, physical devices, notarization and the complete public build on another Mac require separate verification.
 
-The Go engine and its dependencies are unchanged from the previous source release. Live Apple authentication, physical USB operations, notarization and full public build on a second Mac were outside this check. See the README for setup and dependencies.
+В рабочей сборке проверены три источника, повторное обновление и работа без сети. Публичная редакция использует отдельное хранилище и вымышленные данные предпросмотра. Полная версия получает списки и картинки при работе. Вход в Apple, физические устройства, нотариализация и полная сборка на другом Mac требуют отдельной проверки.

@@ -100,9 +100,9 @@ enum Palette {
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
         })
     }
-    static let canvas = adaptive("Canvas",light:NSColor(srgbRed:0.94,green:0.95,blue:0.97,alpha:1),dark:.windowBackgroundColor)
+    static let canvas = adaptive("Canvas",light:NSColor(srgbRed:0.94,green:0.95,blue:0.97,alpha:1),dark:NSColor(srgbRed:0.09,green:0.10,blue:0.125,alpha:1))
     static let surface = Color(nsColor:.controlBackgroundColor)
-    static let card = adaptive("Card",light:.white,dark:NSColor(srgbRed:0.16,green:0.17,blue:0.185,alpha:1))
+    static let card = adaptive("Card",light:.white,dark:NSColor(srgbRed:0.14,green:0.15,blue:0.182,alpha:1))
     static let ink = Color(nsColor:.labelColor)
     static let muted = Color(nsColor:.secondaryLabelColor)
     static let border = adaptive("CardBorder",light:NSColor(srgbRed:0.48,green:0.51,blue:0.57,alpha:1),dark:.separatorColor)
@@ -147,7 +147,7 @@ struct PreferencesView: View {
                         Spacer();Button(L("Забыть…")){profiles.pendingRemoval=account.id}
                     }
                 }
-                Text(L("Для добавления выбери личный режим в окне входа и отметь сохранение Apple ID. Этот список не входит в публичный кеш и резерв на Резервная копия."))
+                Text(L("Для добавления выбери личный режим в окне входа и отметь сохранение Apple ID. Этот список не входит в публичный кеш и резервную копию."))
                     .font(.caption).foregroundStyle(.secondary)
                 if !profiles.message.isEmpty {Text(profiles.message.text).font(.caption).foregroundStyle(.secondary)}
             } header:{Text(L("Личные аккаунты на этом Mac"))}
